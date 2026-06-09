@@ -277,7 +277,15 @@ const TEAM_INFO = {
     // Independents
     "Notre Dame": { conference: "Independent", state: "IN", city: "South Bend", primaryColor: "0C2340" },
     "UConn": { conference: "Independent", state: "CT", city: "Storrs", primaryColor: "000E2F" },
-    "UMass": { conference: "Independent", state: "MA", city: "Amherst", primaryColor: "881C1C" }
+    "UMass": { conference: "Independent", state: "MA", city: "Amherst", primaryColor: "881C1C" },
+
+    // Pac-12 (rebuilding)
+    "Oregon State": { conference: "Pac-12", state: "OR", city: "Corvallis", primaryColor: "DC4405" },
+    "Washington State": { conference: "Pac-12", state: "WA", city: "Pullman", primaryColor: "981E32" },
+
+    // Newly FBS (2025)
+    "Delaware": { conference: "Conference USA", state: "DE", city: "Newark", primaryColor: "033594" },
+    "Missouri State": { conference: "Conference USA", state: "MO", city: "Springfield", primaryColor: "5F0000" }
 };
 
 // Team name aliases (CFBD uses different names sometimes)
@@ -334,17 +342,6 @@ function convertRatingToScale(rating) {
     // CFBD returns rating as 0-1 decimal, convert to 0-100 scale
     if (!rating) return null;
     return Math.round(rating * 100);
-}
-
-function getEligibilityYear(eligibility) {
-    const mapping = {
-        'FR': 'Fr',
-        'SO': 'So',
-        'JR': 'Jr',
-        'SR': 'Sr',
-        'GR': 'Gr'
-    };
-    return mapping[eligibility] || eligibility;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -503,6 +500,19 @@ async function fetchTransferPortalData(year = 2026) {
             const toTeam = normalizeTeamName(transfer.destination);
             const playerName = `${transfer.firstName} ${transfer.lastName}`;
             
+            // CFBD's "eligibility" field is the portal STATUS (Immediate /
+            // Withdrawn / TBD / PendingAppeal), not a class year. Derive a real
+            // status from it: a withdrawal wins, otherwise a destination means
+            // committed, otherwise the player is still in the portal.
+            let status;
+            if (transfer.eligibility === 'Withdrawn') {
+                status = 'Withdrawn';
+            } else if (toTeam) {
+                status = 'Committed';
+            } else {
+                status = 'Entered';
+            }
+
             const playerData = {
                 name: playerName,
                 firstName: transfer.firstName,
@@ -510,12 +520,12 @@ async function fetchTransferPortalData(year = 2026) {
                 position: transfer.position || 'Unknown',
                 rating: convertRatingToScale(transfer.rating),
                 stars: transfer.stars,
-                year: getEligibilityYear(transfer.eligibility),
+                year: null, // CFBD portal does not provide class year
                 transferDate: transfer.transferDate,
-                status: toTeam ? 'Committed' : 'Entered',
+                status: status,
                 origin: fromTeam,
                 careerHistory: [], // Fetched lazily when viewing player
-                playerId: null     // Fetched lazily when viewing player
+                playerId: null     // CFBD portal has no athlete id
             };
             
             // Add to "from" team's playersOut
@@ -962,6 +972,12 @@ app.get('/api/transfers/:team', async (req, res) => {
     }
 });
 
+// Available years (iOS stats/year picker expects { years: [Int] })
+app.get('/api/years', (req, res) => {
+    const current = 2026;
+    res.json({ years: [current, current - 1, current - 2, current - 3, current - 4] });
+});
+
 // List all teams
 app.get('/api/teams', (req, res) => {
     const teams = Object.entries(TEAM_INFO).map(([name, info]) => ({
@@ -1020,7 +1036,7 @@ app.get('/api/stats/:team', async (req, res) => {
                     id: String(stat.playerId || ''),
                     name: stat.player || 'Unknown',
                     team: teamName,
-                    position: stat.category || '',
+                    position: stat.position || '',
                     year: year,
                     passing: null,
                     rushing: null,
@@ -1072,6 +1088,13 @@ app.get('/api/stats/:team', async (req, res) => {
                 if (statType === 'pd' || statType === 'passes_defended') player.defensive.passesDefended = value;
                 if (statType === 'ff' || statType === 'forced_fumbles') player.defensive.forcedFumbles = value;
                 if (statType === 'fr' || statType === 'fumble_recoveries') player.defensive.fumbleRecoveries = value;
+            } else if (category === 'interceptions') {
+                // CFBD reports defensive INTs under their own category
+                if (!player.defensive) player.defensive = {};
+                if (statType === 'int') player.defensive.interceptions = value;
+            } else if (category === 'fumbles') {
+                if (!player.defensive) player.defensive = {};
+                if (statType === 'rec') player.defensive.fumbleRecoveries = value;
             } else if (category === 'kicking') {
                 if (!player.kicking) player.kicking = {};
                 if (statType === 'fgm' || statType === 'field_goals_made') player.kicking.fieldGoalsMade = value;
