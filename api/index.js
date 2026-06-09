@@ -344,6 +344,22 @@ function convertRatingToScale(rating) {
     return Math.round(rating * 100);
 }
 
+// Manually-corrected returnees. CFBD sometimes never flags a player who entered
+// the portal but withdrew and returned to their team, leaving them stuck as an
+// outgoing transfer. List them here (name + their team) to force Withdrawn.
+// Add entries as they're spotted; remove once CFBD/rosters reflect the return.
+const RETURNED_TO_TEAM = [
+    { name: "Rico Scott", team: "Alabama" }
+];
+
+function isKnownReturnee(playerName, teamName) {
+    const n = (playerName || '').toLowerCase().trim();
+    const t = (teamName || '').toLowerCase().trim();
+    return RETURNED_TO_TEAM.some(r =>
+        r.name.toLowerCase() === n && r.team.toLowerCase() === t
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // CFBD API FUNCTIONS
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -511,6 +527,11 @@ async function fetchTransferPortalData(year = 2026) {
                 status = 'Committed';
             } else {
                 status = 'Entered';
+            }
+
+            // Manual correction for players CFBD never flagged as returned.
+            if (isKnownReturnee(playerName, fromTeam)) {
+                status = 'Withdrawn';
             }
 
             const playerData = {
