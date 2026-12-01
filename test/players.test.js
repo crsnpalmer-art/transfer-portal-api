@@ -257,7 +257,7 @@ test('formatHometown', () => {
 test('bioFromRoster: full row', () => {
     const bio = bioFromRoster(roster[0], 2026);
     assert.deepEqual(bio, {
-        playerId: '1', classYear: 'Sr', heightInches: 74, height: `6'2"`,
+        playerId: '1', heightInches: 74, height: `6'2"`,
         weight: 208, jersey: 15, hometown: 'Martin, TN', season: 2026
     });
 });
@@ -265,7 +265,7 @@ test('bioFromRoster: full row', () => {
 test('bioFromRoster: missing fields become null, not 0', () => {
     const bio = bioFromRoster({ id: 99, firstName: 'A', lastName: 'B', height: null, weight: null, jersey: null, year: null }, 2026);
     assert.deepEqual(bio, {
-        playerId: '99', classYear: null, heightInches: null, height: null,
+        playerId: '99', heightInches: null, height: null,
         weight: null, jersey: null, hometown: null, season: 2026
     });
     const bare = bioFromRoster({}, 2025);
@@ -392,4 +392,9 @@ test('careerFromStints: one entry per season when stints overlap', () => {
     const career = careerFromStints([stints('A', 2022, 2023), stints('B', 2023, 2024)]);
     assert.equal(career.length, 3);
     assert.deepEqual(career.map(c => c.year), [2024, 2023, 2022]);
+});
+
+test('bioFromRoster: class year is never included (the source field is unreliable)', () => {
+    const bio = bioFromRoster({ id: 7, year: 1, height: 72, weight: 200 }, 2025);
+    assert.equal('classYear' in bio, false);
 });

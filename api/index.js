@@ -203,7 +203,7 @@ function getTransfers(year) {
                 position: transfer.position || 'Unknown',
                 rating: convertRatingToScale(transfer.rating),
                 stars: transfer.stars,
-                year: null, // legacy field; class year is in bio.classYear
+                year: null, // CFBD has no reliable class year (see lib/players.js)
                 transferDate: transfer.transferDate,
                 status: status,
                 origin: fromTeam,
