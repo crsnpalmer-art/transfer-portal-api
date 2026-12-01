@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 
 const { fetchFromCFBD, cached, cacheLoadedAt, clearCached, withBudget, isConfigured } = require('../lib/cfbd');
-const { TERMS_HTML, PRIVACY_HTML } = require('../lib/legal');
+const { LEGAL_URLS } = require('../lib/legal');
 const { buildTeamDirectory } = require('../lib/teams');
 const seasons = require('../lib/seasons');
 const players = require('../lib/players');
@@ -309,17 +309,16 @@ function searchPlayers(name) {
 // API ENDPOINTS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// Legal pages
+// Legal pages: the policy and terms live on the website. The iOS app links
+// here, so these routes stay and send people on.
 app.get('/legal/terms', (req, res) => {
     edgeCache(res, 3600);
-    res.set('Content-Type', 'text/html; charset=utf-8');
-    res.send(TERMS_HTML);
+    res.redirect(302, LEGAL_URLS.terms);
 });
 
 app.get('/legal/privacy', (req, res) => {
     edgeCache(res, 3600);
-    res.set('Content-Type', 'text/html; charset=utf-8');
-    res.send(PRIVACY_HTML);
+    res.redirect(302, LEGAL_URLS.privacy);
 });
 
 // Index
