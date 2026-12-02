@@ -314,6 +314,11 @@ const isEmpty = value => value == null ||
     (Array.isArray(value) ? value.length === 0 : typeof value === 'object' && Object.keys(value).length === 0);
 const coldTTL = value => (isEmpty(value) ? EMPTY_TTL : COLD_TTL);
 
+// Optional enrichments on /api/team and /api/season must not push those past
+// the website's 10 s fetch timeout; a cold load that misses this keeps running
+// and is in the cache for the next request.
+const ENRICH_MS = 5000;
+
 // Resolves to { value, ok } within `ms`; a failure or a timeout gives ok: false.
 async function optional(promise, ms, label) {
     const FAILED = Symbol('failed');
@@ -367,16 +372,18 @@ function getRecruitingRankings(year) {
 async function getRecruitingClass(year, directory) {
     const [recruits, rankings] = await Promise.all([
         getRecruits(year),
-        optional(getRecruitingRankings(year), 8000, `recruiting rankings ${year}`)
+        optional(getRecruitingRankings(year), 4000, `recruiting rankings ${year}`)
     ]);
     const classes = offseason.recruitingClasses(recruits, rankings.value, name => directory.isFbs(name));
     return { recruits, classes, degraded: !rankings.ok };
 }
 
 // Share of last season's production each team has back, ranked nationally.
-function getReturning(year) {
+// Team names are matched with the directory given (or the current season's),
+// so asking for next season never loads a directory CFBD hasn't published.
+function getReturning(year, directory = null) {
     return cached(`returning:${year}`, coldTTL, async () => {
-        const directory = await getDirectory(year);
+        if (!directory) directory = await getDirectory(seasons.footballSeasonYear());
         const rows = await fetchFromCFBD(`/player/returning?year=${year}`);
         return offseason.rankReturning(offseason.returningByTeam(rows, directory.canonical));
     });
@@ -680,6 +687,14 @@ app.get('/api/season', async (req, res) => {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const model = await getSeasonModel(year);
 
+        // Returning production entering this season and (once CFBD has it)
+        // next, loaded alongside the portal data. Next season is usually not
+        // published yet, so its failure does not mark the answer degraded.
+        const returningLoads = Promise.all([
+            optional(getReturning(year, model.directory), ENRICH_MS, `returning production ${year}`),
+            optional(getReturning(year + 1, model.directory), ENRICH_MS, `returning production ${year + 1}`)
+        ]);
+
         // Portal activity is attached when it can be loaded; the season data
         // is still returned if it cannot.
         let portal = null;
@@ -693,12 +708,8 @@ app.get('/api/season', async (req, res) => {
             console.warn(`⚠️ Season summary without portal data: ${error.message}`);
         }
 
-        // Returning production entering this season and (once CFBD has it) next.
-        const [returning, returningNext] = await Promise.all([
-            optional(getReturning(year), 8000, `returning production ${year}`),
-            optional(getReturning(year + 1), 8000, `returning production ${year + 1}`)
-        ]);
-        if (!returning.ok || !returningNext.ok) degraded = true;
+        const [returning, returningNext] = await returningLoads;
+        if (!returning.ok) degraded = true;
         const brief = r => (r ? { percentPPA: r.percentPPA, usage: r.usage, rank: r.rank } : null);
 
         const summary = seasonData.seasonSummary(model, portal);
@@ -735,6 +746,18 @@ app.get('/api/team/:team', async (req, res) => {
 
         const school = cfbdSchool(directory, teamName);
         let degraded = false;
+
+        // Offseason context: head coach, returning production and the class
+        // signing this season. Loaded alongside advanced stats and the portal,
+        // each capped at ENRICH_MS and left null if it misses.
+        const classYear = year + 1;
+        const offseasonLoads = Promise.all([
+            optional(getTeamCoaches(directory, teamName), ENRICH_MS, `coaches for ${teamName}`),
+            optional(getReturning(year, directory), ENRICH_MS, `returning production ${year}`),
+            optional(getReturning(year + 1, directory), ENRICH_MS, `returning production ${year + 1}`),
+            optional(getRecruitingClass(classYear, directory), ENRICH_MS, `recruiting class ${classYear}`)
+        ]);
+
         const [advancedRows, portal] = await Promise.all([
             cached(`advancedTeam:${teamName}:${year}`, 6 * HOUR, () =>
                 fetchFromCFBD(`/stats/season/advanced?year=${year}&team=${encodeURIComponent(school)}`)
@@ -753,16 +776,10 @@ app.get('/api/team/:team', async (req, res) => {
             })
         ]);
 
-        // Offseason context: head coach, returning production and the class
-        // signing this season. Each is optional and leaves its field null.
-        const classYear = year + 1;
-        const [coaches, returning, returningNext, recruiting] = await Promise.all([
-            optional(getTeamCoaches(directory, teamName), 8000, `coaches for ${teamName}`),
-            optional(getReturning(year), 8000, `returning production ${year}`),
-            optional(getReturning(year + 1), 8000, `returning production ${year + 1}`),
-            optional(getRecruitingClass(classYear, directory), 10000, `recruiting class ${classYear}`)
-        ]);
-        if (![coaches, returning, returningNext, recruiting].every(r => r.ok)) degraded = true;
+        const [coaches, returning, returningNext, recruiting] = await offseasonLoads;
+        // Next season's returning production is usually unpublished; its
+        // absence doesn't count as degraded.
+        if (![coaches, returning, recruiting].every(r => r.ok)) degraded = true;
         if (recruiting.value && recruiting.value.degraded) degraded = true;
 
         const coachInfo = coaches.value ? offseason.teamCoaches(coaches.value, school, year) : null;
@@ -990,6 +1007,15 @@ app.get('/api/player', async (req, res) => {
         const recent = career.slice(0, 4);
         const wanted = players.normalizeName(player.name);
         let statsIncomplete = false;
+
+        // High-school recruiting profile, loaded alongside the stats: the class
+        // of the first college season, or the one before it (a recruit who
+        // enrolled a year late).
+        const firstYear = career.length ? Math.min(...career.map(stint => stint.year)) : null;
+        const recruitLoads = player.id != null && firstYear
+            ? Promise.all([firstYear, firstYear - 1].map(year => optional(getRecruits(year), ENRICH_MS, `recruits ${year}`)))
+            : Promise.resolve(null);
+
         const seasonsWithStats = await Promise.all(recent.map(async stint => {
             let stats = null;
             try {
@@ -1010,13 +1036,9 @@ app.get('/api/player', async (req, res) => {
             return { ...stint, stats };
         }));
 
-        // High-school recruiting profile: the class of the first college
-        // season, or the one before it (a recruit who enrolled a year late).
         let recruiting = null;
-        const firstYear = career.length ? Math.min(...career.map(stint => stint.year)) : null;
-        if (player.id != null && firstYear) {
-            const classes = await Promise.all([firstYear, firstYear - 1].map(year =>
-                optional(getRecruits(year), 5000, `recruits ${year}`)));
+        const classes = await recruitLoads;
+        if (classes) {
             if (!classes.every(c => c.ok)) statsIncomplete = true;
             const hit = offseason.findRecruit(classes.map(c => c.value), player.id);
             if (hit) {
