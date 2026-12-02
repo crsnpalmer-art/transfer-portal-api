@@ -11,6 +11,7 @@ const players = require('../lib/players');
 const seasonData = require('../lib/season');
 const { groupPlayerStats, mergeAdvancedStats } = require('../lib/playerStats');
 const { cacheSecondsFor } = require('../lib/cachePolicy');
+const { loadUsage, usageTTL } = require('../lib/cfbdUsage');
 const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('../lib/transfers');
 
 const app = express();
@@ -350,7 +351,7 @@ app.get('/', (req, res) => {
             'GET /api/advanced-stats/:team - Player PPA and usage for a team',
             'GET /api/roster/:team - Team roster',
             'GET /api/career/:playerName?team= - Career history (legacy shape)',
-            'GET /api/health - Health check with cache status'
+            'GET /api/health - Health check with cache status and CFBD monthly quota'
         ]
     });
 });
@@ -361,6 +362,20 @@ app.get('/api/health', async (req, res) => {
     const target = seasons.targetPortalCycle(now);
     const loadedAt = cacheLoadedAt(`transfers:${target}`) || cacheLoadedAt(`transfers:${target - 1}`);
 
+    // CFBD quota: cached 15 minutes (1 minute when half of it failed). Health
+    // still answers if CFBD is slow or down; `cfbd.error` says so.
+    let cfbd = null;
+    if (isConfigured()) {
+        try {
+            cfbd = await withBudget(cached('cfbd:usage', usageTTL, () => loadUsage(fetchFromCFBD)), 5000);
+            if (!cfbd) cfbd = { error: 'CFBD usage timed out' };
+        } catch (error) {
+            console.warn(`⚠️ CFBD usage unavailable: ${error.message}`);
+            cfbd = { error: 'CFBD usage unavailable' };
+        }
+    }
+
+    res.set('Cache-Control', 'no-store');
     res.json({
         status: 'ok',
         cache: {
@@ -369,7 +384,8 @@ app.get('/api/health', async (req, res) => {
         },
         footballSeason: seasons.footballSeasonYear(now),
         targetPortalCycle: target,
-        cfbdConfigured: isConfigured()
+        cfbdConfigured: isConfigured(),
+        cfbd
     });
 });
 

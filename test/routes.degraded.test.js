@@ -201,3 +201,30 @@ test('a returnee correction applies to its own cycle only', quiet(async () => {
     assert.equal(await statusIn(entry.year), 'Withdrawn');
     assert.equal(await statusIn(entry.year - 1), 'Entered');
 }));
+
+test('health reports the CFBD quota, and still answers when CFBD is down', quiet(async () => {
+    process.env.CFBD_API_KEY = 'test-key';
+    try {
+        cfbd = url => {
+            if (url.endsWith('/info')) return { tierName: 'Tier 3', monthlyLimit: 75000, usedCalls: 7500, remainingCalls: 67500, resetAt: '2027-01-01T00:00:00.000Z' };
+            if (url.endsWith('/info/usage')) return { window: {}, totals: { requests: 10 }, topEndpoints: [] };
+            return null;
+        };
+        let res = await fetch(`${base}/api/health`);
+        let body = await res.json();
+        assert.equal(res.status, 200);
+        assert.equal(cacheOf(res), 'no-store');
+        assert.equal(body.cfbd.quota.remaining, 67500);
+        assert.equal(body.cfbd.quota.percentUsed, 10);
+
+        clearCached();
+        cfbd = () => null;
+        res = await fetch(`${base}/api/health`);
+        body = await res.json();
+        assert.equal(res.status, 200);
+        assert.equal(body.status, 'ok');
+        assert.equal(body.cfbd.error, 'CFBD usage unavailable');
+    } finally {
+        delete process.env.CFBD_API_KEY;
+    }
+}));
