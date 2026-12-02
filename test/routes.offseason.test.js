@@ -80,10 +80,20 @@ test('/api/recruiting without CFBD rankings (call failed) is cached briefly', qu
     assert.equal(cacheOf(res), SHORT);
 }));
 
-test('/api/recruiting with recruits down is a generic 500', quiet(async () => {
+test('/api/recruiting with recruits down is a generic 503, not cached', quiet(async () => {
     cfbd = url => (url.includes('/teams/fbs') ? TEAMS : null);
     const res = await fetch(`${base}/api/recruiting`);
-    assert.equal(res.status, 500);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('retry-after'), '30');
+    assert.equal(cacheOf(res), 'no-store');
+    assert.deepEqual(await res.json(), { error: 'Failed to fetch recruiting data' });
+}));
+
+test('/api/recruiting/:team with recruits down is a 503', quiet(async () => {
+    cfbd = url => (url.includes('/teams/fbs') ? TEAMS : null);
+    const res = await fetch(`${base}/api/recruiting/Alabama?year=2027`);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('retry-after'), '30');
     assert.deepEqual(await res.json(), { error: 'Failed to fetch recruiting data' });
 }));
 

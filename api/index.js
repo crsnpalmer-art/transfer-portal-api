@@ -76,6 +76,17 @@ function sendError(res, where, error, message) {
     res.status(500).json({ error: message });
 }
 
+// Like sendError, but a CFBD failure or timeout (`error.upstream`) is a 503
+// with Retry-After, so clients and the CDN treat it as temporary.
+const UPSTREAM_RETRY_AFTER_SECONDS = 30;
+function sendUpstreamError(res, where, error, message) {
+    if (!error || !error.upstream) return sendError(res, where, error, message);
+    console.error(`Upstream failure in ${where}:`, error);
+    res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
+    res.set('Cache-Control', 'no-store');
+    res.status(503).json({ error: message });
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // DATA LOADERS
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -348,12 +359,18 @@ function getCoachIndex(season) {
 }
 
 // One class of high-school recruits, trimmed to the fields served. A class
-// that has already signed changes rarely and is kept for a week.
+// that has already signed changes rarely and is kept for a week. The full
+// class is a large CFBD answer that can take over 15 s on a cold call, so it
+// gets 25 s and one retry on timeout (within the 60 s maxDuration).
+const RECRUITS_TIMEOUT_MS = 25000;
 function getRecruits(year) {
     const keep = year < currentClassYear() ? FROZEN_TTL : COLD_TTL;
     return cached(`recruits:${year}`, rows => (rows.length ? keep : EMPTY_TTL), async () => {
         const directory = await getDirectory(seasons.footballSeasonYear());
-        const rows = await fetchFromCFBD(`/recruiting/players?year=${year}&classification=HighSchool`, { timeoutMs: 15000 });
+        const rows = await fetchFromCFBD(`/recruiting/players?year=${year}&classification=HighSchool`, {
+            timeoutMs: RECRUITS_TIMEOUT_MS,
+            timeoutRetries: 1
+        });
         return (Array.isArray(rows) ? rows : []).map(row => offseason.slimRecruit(row, directory.canonical));
     });
 }
@@ -839,7 +856,7 @@ app.get('/api/recruiting', async (req, res) => {
                 .slice(0, 50)
         });
     } catch (error) {
-        sendError(res, '/api/recruiting', error, 'Failed to fetch recruiting data');
+        sendUpstreamError(res, '/api/recruiting', error, 'Failed to fetch recruiting data');
     }
 });
 
@@ -858,7 +875,7 @@ app.get('/api/recruiting/:team', async (req, res) => {
         edgeCacheFor(res, degraded || recruits.length === 0, ...COLD_EDGE);
         res.json({ team, year, ...offseason.teamClass(recruits, team, classes) });
     } catch (error) {
-        sendError(res, '/api/recruiting/:team', error, 'Failed to fetch recruiting data');
+        sendUpstreamError(res, '/api/recruiting/:team', error, 'Failed to fetch recruiting data');
     }
 });
 
