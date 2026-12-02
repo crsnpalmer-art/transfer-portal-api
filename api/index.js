@@ -12,6 +12,7 @@ const seasonData = require('../lib/season');
 const { groupPlayerStats, mergeAdvancedStats } = require('../lib/playerStats');
 const { cacheSecondsFor } = require('../lib/cachePolicy');
 const { loadUsage, usageTTL } = require('../lib/cfbdUsage');
+const offseason = require('../lib/offseason');
 const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('../lib/transfers');
 
 const app = express();
@@ -32,6 +33,9 @@ const STATS_TTL = 30 * MINUTE;        // per-team player stats and rosters
 const DIRECTORY_TTL = 24 * HOUR;      // team list and conferences
 const ROSTER_INDEX_TTL = 24 * HOUR;   // league-wide roster used for player bios
 const PLAYER_TTL = 24 * HOUR;         // player search results
+const COLD_TTL = 24 * HOUR;           // coaches, recruiting, returning production
+const FROZEN_TTL = 7 * 24 * HOUR;     // recruiting classes already signed
+const EMPTY_TTL = HOUR;               // an empty CFBD answer is asked again sooner
 
 // The target cycle becomes the default once the source lists this many entries.
 const PORTAL_MIN_ENTRIES = Number(process.env.PORTAL_MIN_ENTRIES) || 25;
@@ -301,6 +305,83 @@ function getTeamPlayerStats(directory, team, year) {
     });
 }
 
+// ── Offseason loaders (Phase 2) ──────────────────────────────────────────────
+// Each is cached for a day in memory (an empty answer for an hour) and is
+// attached to responses with optional(), so a slow or failed load leaves the
+// field null and marks the response degraded instead of failing it.
+
+const isEmpty = value => value == null ||
+    (Array.isArray(value) ? value.length === 0 : typeof value === 'object' && Object.keys(value).length === 0);
+const coldTTL = value => (isEmpty(value) ? EMPTY_TTL : COLD_TTL);
+
+// Resolves to { value, ok } within `ms`; a failure or a timeout gives ok: false.
+async function optional(promise, ms, label) {
+    const FAILED = Symbol('failed');
+    const value = await withBudget(Promise.resolve(promise).catch(error => {
+        console.warn(`⚠️ ${label} unavailable: ${error.message}`);
+        return FAILED;
+    }), ms, FAILED);
+    return value === FAILED ? { value: null, ok: false } : { value, ok: true };
+}
+
+// The high-school class signing during a football season (class of 2027 in
+// the 2026 season).
+function currentClassYear(now = new Date()) {
+    return seasons.footballSeasonYear(now) + 1;
+}
+
+// Every head coach a team has had, with their seasons at that school.
+function getTeamCoaches(directory, team) {
+    const school = cfbdSchool(directory, team);
+    return cached(`coaches:${team}`, coldTTL, () => fetchFromCFBD(`/coaches?team=${encodeURIComponent(school)}`));
+}
+
+// FBS head coaches this season and last, to find a coach by id.
+function getCoachIndex(season) {
+    return cached(`coachIndex:${season}`, coldTTL, () =>
+        fetchFromCFBD(`/coaches?minYear=${season - 1}&maxYear=${season}`, { timeoutMs: 15000 }));
+}
+
+// One class of high-school recruits, trimmed to the fields served. A class
+// that has already signed changes rarely and is kept for a week.
+function getRecruits(year) {
+    const keep = year < currentClassYear() ? FROZEN_TTL : COLD_TTL;
+    return cached(`recruits:${year}`, rows => (rows.length ? keep : EMPTY_TTL), async () => {
+        const directory = await getDirectory(seasons.footballSeasonYear());
+        const rows = await fetchFromCFBD(`/recruiting/players?year=${year}&classification=HighSchool`, { timeoutMs: 15000 });
+        return (Array.isArray(rows) ? rows : []).map(row => offseason.slimRecruit(row, directory.canonical));
+    });
+}
+
+// CFBD's team class rankings; empty until a class has signed.
+function getRecruitingRankings(year) {
+    return cached(`recruitRankings:${year}`, coldTTL, async () => {
+        const directory = await getDirectory(seasons.footballSeasonYear());
+        const rows = await fetchFromCFBD(`/recruiting/teams?year=${year}`);
+        return (Array.isArray(rows) ? rows : []).map(row => ({ ...row, team: directory.canonical(row.team) }));
+    });
+}
+
+// Recruits plus the team table for a class. Rankings are optional: without
+// them teams are ordered by commits (`rankingSource: 'commits'`).
+async function getRecruitingClass(year, directory) {
+    const [recruits, rankings] = await Promise.all([
+        getRecruits(year),
+        optional(getRecruitingRankings(year), 8000, `recruiting rankings ${year}`)
+    ]);
+    const classes = offseason.recruitingClasses(recruits, rankings.value, name => directory.isFbs(name));
+    return { recruits, classes, degraded: !rankings.ok };
+}
+
+// Share of last season's production each team has back, ranked nationally.
+function getReturning(year) {
+    return cached(`returning:${year}`, coldTTL, async () => {
+        const directory = await getDirectory(year);
+        const rows = await fetchFromCFBD(`/player/returning?year=${year}`);
+        return offseason.rankReturning(offseason.returningByTeam(rows, directory.canonical));
+    });
+}
+
 function searchPlayers(name) {
     const key = players.normalizeName(name);
     return cached(`playerSearch:${key}`, PLAYER_TTL, () =>
@@ -350,6 +431,9 @@ app.get('/', (req, res) => {
             'GET /api/stats/:team - Player season stats for a team',
             'GET /api/advanced-stats/:team - Player PPA and usage for a team',
             'GET /api/roster/:team - Team roster',
+            'GET /api/recruiting?year= - High-school class for every FBS team, plus the top recruits',
+            'GET /api/recruiting/:team?year= - One team\'s high-school class',
+            'GET /api/coach/:id?team= - A head coach\'s career',
             'GET /api/career/:playerName?team= - Career history (legacy shape)',
             'GET /api/health - Health check with cache status and CFBD monthly quota'
         ]
@@ -609,9 +693,23 @@ app.get('/api/season', async (req, res) => {
             console.warn(`⚠️ Season summary without portal data: ${error.message}`);
         }
 
+        // Returning production entering this season and (once CFBD has it) next.
+        const [returning, returningNext] = await Promise.all([
+            optional(getReturning(year), 8000, `returning production ${year}`),
+            optional(getReturning(year + 1), 8000, `returning production ${year + 1}`)
+        ]);
+        if (!returning.ok || !returningNext.ok) degraded = true;
+        const brief = r => (r ? { percentPPA: r.percentPPA, usage: r.usage, rank: r.rank } : null);
+
+        const summary = seasonData.seasonSummary(model, portal);
+        for (const [name, team] of Object.entries(summary.teams)) {
+            team.returning = brief(returning.value && returning.value[name]);
+            team.returningNext = brief(returningNext.value && returningNext.value[name]);
+        }
+
         edgeCacheFor(res, degraded, 3600, 24 * 3600);
         res.json({
-            ...seasonData.seasonSummary(model, portal),
+            ...summary,
             lastUpdated: new Date(cacheLoadedAt(`season:${year}`) || Date.now()).toISOString()
         });
     } catch (error) {
@@ -655,13 +753,134 @@ app.get('/api/team/:team', async (req, res) => {
             })
         ]);
 
+        // Offseason context: head coach, returning production and the class
+        // signing this season. Each is optional and leaves its field null.
+        const classYear = year + 1;
+        const [coaches, returning, returningNext, recruiting] = await Promise.all([
+            optional(getTeamCoaches(directory, teamName), 8000, `coaches for ${teamName}`),
+            optional(getReturning(year), 8000, `returning production ${year}`),
+            optional(getReturning(year + 1), 8000, `returning production ${year + 1}`),
+            optional(getRecruitingClass(classYear, directory), 10000, `recruiting class ${classYear}`)
+        ]);
+        if (![coaches, returning, returningNext, recruiting].every(r => r.ok)) degraded = true;
+        if (recruiting.value && recruiting.value.degraded) degraded = true;
+
+        const coachInfo = coaches.value ? offseason.teamCoaches(coaches.value, school, year) : null;
+        const teamRecruits = recruiting.value
+            ? offseason.teamClass(recruiting.value.recruits, teamName, recruiting.value.classes)
+            : null;
+
         edgeCacheFor(res, degraded, 3600, 24 * 3600);
-        res.json(seasonData.teamDetail(model, teamName, {
-            advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
-            portal
-        }));
+        res.json({
+            ...seasonData.teamDetail(model, teamName, {
+                advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
+                portal
+            }),
+            coach: coachInfo,
+            returningProduction: {
+                season: (returning.value && returning.value[teamName]) || null,
+                next: (returningNext.value && returningNext.value[teamName]) || null
+            },
+            recruitingClass: teamRecruits ? {
+                year: classYear,
+                rank: teamRecruits.rank,
+                points: teamRecruits.points,
+                rankingSource: teamRecruits.rankingSource,
+                commits: teamRecruits.commits,
+                averageRating: teamRecruits.averageRating,
+                stars: teamRecruits.stars
+            } : null
+        });
     } catch (error) {
         sendError(res, '/api/team/:team', error, 'Failed to fetch team data');
+    }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// OFFSEASON ENDPOINTS (coaches, recruiting)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const COLD_EDGE = [24 * 3600, 48 * 3600];
+
+// Every FBS team's high-school class for a year, plus the top recruits.
+// Usage: /api/recruiting?year=2027 (defaults to the class signing now)
+app.get('/api/recruiting', async (req, res) => {
+    try {
+        const year = seasons.parseYear(req.query.year, currentClassYear());
+        const directory = await getDirectory(seasons.footballSeasonYear());
+        const { recruits, classes, degraded } = await getRecruitingClass(year, directory);
+
+        edgeCacheFor(res, degraded || recruits.length === 0, ...COLD_EDGE);
+        res.json({
+            year,
+            rankingSource: classes.rankingSource,
+            recruitCount: recruits.length,
+            teams: classes.teams,
+            topRecruits: [...recruits]
+                .filter(r => r.ranking !== null)
+                .sort((a, b) => a.ranking - b.ranking)
+                .slice(0, 50)
+        });
+    } catch (error) {
+        sendError(res, '/api/recruiting', error, 'Failed to fetch recruiting data');
+    }
+});
+
+// One team's high-school class: rank, totals, commits by position, recruits.
+// Usage: /api/recruiting/Alabama?year=2027
+app.get('/api/recruiting/:team', async (req, res) => {
+    try {
+        const year = seasons.parseYear(req.query.year, currentClassYear());
+        const directory = await getDirectory(seasons.footballSeasonYear());
+        const team = directory.canonical(safeDecode(req.params.team));
+        if (!directory.isFbs(team)) {
+            return res.status(404).json({ error: 'Team not found', team: req.params.team });
+        }
+
+        const { recruits, classes, degraded } = await getRecruitingClass(year, directory);
+        edgeCacheFor(res, degraded || recruits.length === 0, ...COLD_EDGE);
+        res.json({ team, year, ...offseason.teamClass(recruits, team, classes) });
+    } catch (error) {
+        sendError(res, '/api/recruiting/:team', error, 'Failed to fetch recruiting data');
+    }
+});
+
+// A head coach's career by CFBD coach id. Coaches from this season and last
+// are found directly; for an earlier coach pass ?team= (a school they led).
+// Usage: /api/coach/564 or /api/coach/406?team=Alabama
+app.get('/api/coach/:id', async (req, res) => {
+    try {
+        const id = String(req.params.id || '');
+        if (!/^\d{1,9}$/.test(id)) {
+            return res.status(400).json({ error: 'Coach id must be a number', usage: '/api/coach/564' });
+        }
+
+        const season = seasons.footballSeasonYear();
+        const directory = await getDirectory(season);
+        const sameId = row => row && String(row.id) === id;
+
+        let row = (await getCoachIndex(season) || []).find(sameId) || null;
+        const teamHint = queryString(req.query.team);
+        if (!row && teamHint) {
+            const team = directory.canonical(safeDecode(teamHint));
+            if (directory.isFbs(team)) row = (await getTeamCoaches(directory, team) || []).find(sameId) || null;
+        }
+        if (!row) {
+            edgeCacheFor(res, true, ...COLD_EDGE);
+            return res.status(404).json({ error: 'Coach not found', id });
+        }
+
+        // The full career across schools; the row found above only has the
+        // seasons that matched its query.
+        const full = await optional(cached(`coach:${id}`, coldTTL, () => fetchFromCFBD(
+            `/coaches?firstName=${encodeURIComponent(row.firstName || '')}&lastName=${encodeURIComponent(row.lastName || '')}`
+        )), 8000, `coach ${id}`);
+        const match = (full.value || []).find(sameId);
+
+        edgeCacheFor(res, !match, ...COLD_EDGE);
+        res.json({ coach: offseason.coachProfile(match || row, directory.canonical), complete: !!match });
+    } catch (error) {
+        sendError(res, '/api/coach/:id', error, 'Failed to fetch coach');
     }
 });
 
@@ -791,6 +1010,29 @@ app.get('/api/player', async (req, res) => {
             return { ...stint, stats };
         }));
 
+        // High-school recruiting profile: the class of the first college
+        // season, or the one before it (a recruit who enrolled a year late).
+        let recruiting = null;
+        const firstYear = career.length ? Math.min(...career.map(stint => stint.year)) : null;
+        if (player.id != null && firstYear) {
+            const classes = await Promise.all([firstYear, firstYear - 1].map(year =>
+                optional(getRecruits(year), 5000, `recruits ${year}`)));
+            if (!classes.every(c => c.ok)) statsIncomplete = true;
+            const hit = offseason.findRecruit(classes.map(c => c.value), player.id);
+            if (hit) {
+                recruiting = {
+                    year: hit.year,
+                    stars: hit.stars,
+                    rating: hit.rating,
+                    ranking: hit.ranking,
+                    position: hit.position,
+                    highSchool: hit.highSchool,
+                    hometown: hit.hometown,
+                    committedTo: hit.committedTo
+                };
+            }
+        }
+
         // A lookup that failed is retried soon rather than cached for hours.
         edgeCacheFor(res, statsIncomplete, 6 * 3600, 24 * 3600);
         res.json({
@@ -807,6 +1049,7 @@ app.get('/api/player', async (req, res) => {
                 weight: player.weight != null ? Number(player.weight) : null,
                 hometown: player.hometown || null
             },
+            recruiting,
             career: [...seasonsWithStats, ...career.slice(4).map(stint => ({ ...stint, stats: null }))]
         });
     } catch (error) {

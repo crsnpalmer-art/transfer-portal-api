@@ -16,15 +16,18 @@ All `GET` unless noted. Most take an optional `year` (a portal cycle).
 
 | Path | What it returns |
 | --- | --- |
-| `/api/health` | Liveness check |
+| `/api/health` | Liveness check, plus CFBD monthly quota (`cfbd.quota`) and the last 7 days' top endpoints |
 | `/api/seasons`, `/api/years` | Portal cycles available |
 | `/api/teams` | FBS teams |
 | `/api/transfers`, `/api/transfers/:team` | Transfer feed, all or one team |
 | `/api/data-quality` | Feed coverage diagnostics |
-| `/api/season`, `/api/team/:team` | Season summary and team page data |
-| `/api/players/search`, `/api/player` | Player search and profile |
+| `/api/season`, `/api/team/:team` | Season summary and team page data. Team adds `coach`, `returningProduction` and `recruitingClass`; season adds `returning`/`returningNext` per team |
+| `/api/players/search`, `/api/player` | Player search and profile (profile includes high-school `recruiting` when CFBD has it) |
 | `/api/career/:playerName` | A player's career |
 | `/api/stats/:team`, `/api/advanced-stats/:team`, `/api/roster/:team` | Team stats and roster |
+| `/api/recruiting?year=` | Every FBS team's high-school class and the top 50 recruits (defaults to the class signing now) |
+| `/api/recruiting/:team?year=` | One team's class: rank, totals, commits by position, recruits |
+| `/api/coach/:id?team=` | A head coach's career. This and last season's coaches resolve by id; earlier ones need `?team=` |
 | `POST /api/refresh` | Force a fresh transfer feed (see below) |
 | `/legal/terms`, `/legal/privacy` | Legal pages |
 
@@ -37,6 +40,17 @@ Errors are `{ "error": "..." }` with no internal details.
   to 5 minutes) instead of the normal length, so it heals quickly
   (`lib/cachePolicy.js`). Partial advanced stats are held in memory for 30
   seconds.
+- **Offseason data is cold.** Coaches, recruiting and returning production
+  are kept in memory for 24 hours (an empty CFBD answer for 1 hour, signed
+  classes for 7 days) and the recruiting and coach endpoints are edge-cached
+  for 24 hours. On `/api/team` and `/api/season` each is optional: a slow
+  or failed load leaves the field null and the response gets the 60-second
+  degraded cache (`lib/offseason.js`).
+- **Class rankings before signing.** Until CFBD publishes team class
+  rankings, `rankingSource` is `averageRating`: classes are ordered by
+  average recruit rating, with fewer than five commits listed last.
+- **CFBD quota.** 75,000 calls a month. `/api/health` shows what's left;
+  the `/info` calls it makes don't count against it.
 - **Counts leave out Withdrawn.** Team totals and net change count active
   portal entries only; players who withdrew are still listed
   (`lib/transfers.js`).
