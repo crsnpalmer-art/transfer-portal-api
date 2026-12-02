@@ -870,3 +870,33 @@ test('teamDetail: advanced block is trimmed, portal passes through', () => {
     assert.deepEqual(d.portal, { in: 1 });
     assert.equal(S.trimAdvanced(null), null);
 });
+
+// ── Early-season standings ───────────────────────────────────────────────────
+
+test('buildStandings: a team with 0 conference games still appears in its conference table', () => {
+    const tables = standingsFor(
+        [['Georgia', 'SEC'], ['Alabama', 'SEC'], ['Notre Dame', 'FBS Independents']],
+        [
+            rec('Georgia', [1, 0], [0, 0]),
+            rec('Alabama', [0, 1], [0, 0]),
+            rec('Notre Dame', [1, 0], [0, 0])
+        ]
+    );
+    const sec = tables.find(t => t.conference === 'SEC');
+    assert.deepEqual(sec.teams.map(t => t.team), ['Georgia', 'Alabama']);
+    // No conference games yet: both share the top rank rather than being
+    // ranked by overall record as if they were independents.
+    assert.deepEqual(sec.teams.map(t => [t.rank, t.tied]), [[1, true], [1, true]]);
+    assert.ok(!tables.find(t => t.conference === 'Independent').teams.some(t => t.team === 'Georgia'));
+});
+
+test('buildStandings: once a conference game is played it decides the order, not overall record', () => {
+    const tables = standingsFor(
+        [['Georgia', 'SEC'], ['Alabama', 'SEC']],
+        [
+            rec('Georgia', [3, 0], [0, 1]),
+            rec('Alabama', [1, 2], [1, 0])
+        ]
+    );
+    assert.deepEqual(tables[0].teams.map(t => t.team), ['Alabama', 'Georgia']);
+});

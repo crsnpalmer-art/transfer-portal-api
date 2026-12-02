@@ -1,0 +1,203 @@
+// Route behaviour when CFBD is down or partly down: short CDN caches for
+// degraded answers, generic error bodies, and no X-Powered-By header.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+delete process.env.CFBD_API_KEY;
+delete process.env.REFRESH_SECRET;
+
+// `cfbd` decides each CFBD call: a function (url) -> JSON body, or null to fail.
+const realFetch = global.fetch;
+const localOrigins = [];
+let cfbd = () => null;
+global.fetch = (url, ...rest) => {
+    const text = String(url);
+    if (localOrigins.some(origin => text.startsWith(origin))) return realFetch(url, ...rest);
+    const body = cfbd(text);
+    if (body === null) return Promise.reject(new Error(`CFBD down: ${text}`));
+    return Promise.resolve(new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+    }));
+};
+
+const { clearCached } = require('../lib/cfbd');
+const app = require('../api/index.js');
+let server;
+let base;
+
+test.before(async () => {
+    server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
+    localOrigins.push(base);
+});
+
+test.after(() => new Promise(resolve => server.close(resolve)));
+
+test.beforeEach(() => {
+    clearCached();
+    cfbd = () => null;
+});
+
+const quiet = fn => async () => {
+    const err = console.error;
+    const log = console.log;
+    const warn = console.warn;
+    console.error = console.log = console.warn = () => {};
+    try { return await fn(); } finally {
+        console.error = err; console.log = log; console.warn = warn;
+    }
+};
+
+const cacheOf = res => res.headers.get('cache-control');
+
+const TEAMS = [{ id: 333, school: 'Alabama', conference: 'SEC' }];
+const portalRow = (first, last, origin, destination, eligibility = 'Immediate') => ({
+    firstName: first, lastName: last, position: 'WR', origin, destination, eligibility,
+    transferDate: '2026-01-05T00:00:00', rating: 0.9, stars: 4
+});
+
+// ── Basics ───────────────────────────────────────────────────────────────────
+
+test('the X-Powered-By header is not sent', quiet(async () => {
+    const res = await fetch(`${base}/api/years`);
+    assert.equal(res.headers.get('x-powered-by'), null);
+}));
+
+test('a failing route answers with the generic error only, never error.message', quiet(async () => {
+    // Everything fails, so the transfer feed cannot load at all.
+    const res = await fetch(`${base}/api/transfers`);
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.deepEqual(body, { error: 'Failed to fetch transfer data' });
+    assert.ok(!JSON.stringify(body).includes('CFBD down'));
+}));
+
+// ── Degraded responses get a short cache ─────────────────────────────────────
+
+test('/api/teams from the built-in list is cached briefly', quiet(async () => {
+    const res = await fetch(`${base}/api/teams`);
+    const body = await res.json();
+    assert.equal(body.source, 'built-in');
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+}));
+
+test('/api/teams from CFBD keeps the long cache', quiet(async () => {
+    cfbd = url => (url.includes('/teams/fbs') ? TEAMS : null);
+    const res = await fetch(`${base}/api/teams`);
+    const body = await res.json();
+    assert.equal(body.source, 'cfbd');
+    assert.equal(cacheOf(res), 'public, s-maxage=3600, stale-while-revalidate=43200');
+}));
+
+test('/api/advanced-stats with failed CFBD calls is cached briefly', quiet(async () => {
+    const res = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).playerCount, 0);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+}));
+
+test('/api/advanced-stats keeps the normal cache when both calls work', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/ppa/players/season')) return [{ id: 1, name: 'A B', averagePPA: { all: 1 } }];
+        if (url.includes('/player/usage')) return [{ id: 1, name: 'A B', usage: { overall: 0.2 } }];
+        return null;
+    };
+    const res = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal((await res.json()).playerCount, 1);
+    assert.equal(cacheOf(res), 'public, s-maxage=1800, stale-while-revalidate=21600');
+}));
+
+test('/api/advanced-stats does not hold a failed result for the full in-memory TTL', quiet(async () => {
+    const res = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal((await res.json()).playerCount, 0);
+    // CFBD recovers: the next request must reload instead of reusing the empty result.
+    // (The loader keeps it for 30 seconds at most, so recovery is checked by
+    // expiring the entry the way time passing would.)
+    const { expireCached } = require('../lib/cfbd');
+    expireCached('advancedPlayers:');
+    cfbd = url => {
+        if (url.includes('/ppa/players/season')) return [{ id: 1, name: 'A B', averagePPA: { all: 1 } }];
+        if (url.includes('/player/usage')) return [];
+        return null;
+    };
+    const again = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal((await again.json()).playerCount, 1);
+}));
+
+test('/api/seasons with CFBD down (fallback cycle) is cached briefly', quiet(async () => {
+    const res = await fetch(`${base}/api/seasons`);
+    assert.equal(res.status, 200);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+}));
+
+test('/api/transfers without player bios is cached briefly', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/portal')) return [portalRow('Pat', 'Lee', 'Alabama', null)];
+        return null; // the roster used for bios fails
+    };
+    const res = await fetch(`${base}/api/transfers`);
+    const body = await res.json();
+    assert.equal(body.cycle.bios.included, false);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+}));
+
+test('/api/transfers/:team without player bios is cached briefly', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/portal')) return [portalRow('Pat', 'Lee', 'Alabama', null)];
+        return null;
+    };
+    const res = await fetch(`${base}/api/transfers/Alabama`);
+    assert.equal(res.status, 200);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+}));
+
+// ── Withdrawn counts ─────────────────────────────────────────────────────────
+
+test('/api/transfers totals and the team netChange both leave out withdrawn players', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/portal')) {
+            return [
+                portalRow('Pat', 'Lee', 'Alabama', null),
+                portalRow('Sam', 'Roe', 'Alabama', null, 'Withdrawn'),
+                portalRow('Kit', 'Fox', 'Alabama', null, 'Withdrawn')
+            ];
+        }
+        return null;
+    };
+    const all = await (await fetch(`${base}/api/transfers`)).json();
+    // The lists still carry the withdrawn players...
+    assert.equal(all.teams.Alabama.playersOut.length, 3);
+    // ...but the totals do not count them.
+    assert.equal(all.totalPlayers, 1);
+    assert.equal(all.totalMovement, 1);
+
+    const team = await (await fetch(`${base}/api/transfers/Alabama`)).json();
+    assert.equal(team.playersOut.length, 3);
+    assert.equal(team.netChange, -1);
+}));
+
+test('a returnee correction applies to its own cycle only', quiet(async () => {
+    const { RETURNED_TO_TEAM } = require('../lib/transfers');
+    const entry = RETURNED_TO_TEAM[0];
+    const [first, ...rest] = entry.name.split(' ');
+    const team = { id: 1, school: entry.team, conference: 'SEC' };
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return [team];
+        if (url.includes('/player/portal')) return [portalRow(first, rest.join(' '), entry.team, null)];
+        return null;
+    };
+    const statusIn = async year => {
+        const body = await (await fetch(`${base}/api/transfers/${encodeURIComponent(entry.team)}?year=${year}`)).json();
+        return body.playersOut[0].status;
+    };
+    assert.equal(await statusIn(entry.year), 'Withdrawn');
+    assert.equal(await statusIn(entry.year - 1), 'Entered');
+}));

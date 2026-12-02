@@ -10,8 +10,11 @@ const seasons = require('../lib/seasons');
 const players = require('../lib/players');
 const seasonData = require('../lib/season');
 const { groupPlayerStats, mergeAdvancedStats } = require('../lib/playerStats');
+const { cacheSecondsFor } = require('../lib/cachePolicy');
+const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('../lib/transfers');
 
 const app = express();
+app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json());
 
@@ -55,25 +58,17 @@ function convertRatingToScale(rating) {
     return Math.round(rating * 100);
 }
 
-// Manually-corrected returnees. CFBD sometimes never flags a player who entered
-// the portal but withdrew and returned to their team, leaving them stuck as an
-// outgoing transfer. List them here (name + their team) to force Withdrawn.
-// Add entries as they're spotted; remove once CFBD/rosters reflect the return.
-const RETURNED_TO_TEAM = [
-    { name: "Rico Scott", team: "Alabama" }
-];
-
-function isKnownReturnee(playerName, teamName) {
-    const n = (playerName || '').toLowerCase().trim();
-    const t = (teamName || '').toLowerCase().trim();
-    return RETURNED_TO_TEAM.some(r =>
-        r.name.toLowerCase() === n && r.team.toLowerCase() === t
-    );
+// Same as edgeCache, but a degraded answer (a fallback, or data left out
+// because CFBD failed) gets a short cache so the CDN retries soon.
+function edgeCacheFor(res, degraded, seconds, staleSeconds) {
+    const cache = cacheSecondsFor(degraded, seconds, staleSeconds);
+    edgeCache(res, cache.seconds, cache.stale);
 }
 
+// The detail goes to the server log only; clients get the generic message.
 function sendError(res, where, error, message) {
     console.error(`Error in ${where}:`, error);
-    res.status(500).json({ error: message, message: error.message });
+    res.status(500).json({ error: message });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -115,15 +110,20 @@ function loadPortalRows(year) {
 async function resolveCycles(now = new Date()) {
     const target = seasons.targetPortalCycle(now);
     let targetEntries = 0;
+    let degraded = false;
     try {
         const rows = await loadPortalRows(target);
         targetEntries = Array.isArray(rows) ? rows.length : 0;
     } catch (error) {
+        degraded = true;
         console.warn(`⚠️ Could not check the ${target} cycle: ${error.message}`);
     }
     const context = { target, targetEntries, minEntries: PORTAL_MIN_ENTRIES };
     return {
         ...context,
+        // True when CFBD failed and the default cycle is a guess; responses
+        // built on it get a short cache.
+        degraded,
         defaultCycle: seasons.chooseDefaultCycle(context),
         statusOf: year => seasons.cycleStatus(year, context)
     };
@@ -186,7 +186,7 @@ function getTransfers(year) {
             }
 
             // Manual correction for players CFBD never flagged as returned.
-            if (isKnownReturnee(playerName, fromTeam)) {
+            if (isKnownReturnee(playerName, fromTeam, year)) {
                 status = 'Withdrawn';
             }
 
@@ -380,6 +380,7 @@ app.get('/api/seasons', async (req, res) => {
         const now = new Date();
         const cycles = await resolveCycles(now);
 
+        let incomplete = cycles.degraded;
         const describe = async year => {
             let entries = null;
             let latestEntryDate = null;
@@ -392,19 +393,21 @@ app.get('/api/seasons', async (req, res) => {
                     }
                 }
             } catch (error) {
+                incomplete = true;
                 console.warn(`⚠️ Could not describe the ${year} cycle: ${error.message}`);
             }
             return { year, status: cycles.statusOf(year), entries, latestEntryDate, isDefault: year === cycles.defaultCycle };
         };
 
-        edgeCache(res, 300);
+        const portalCycles = await Promise.all([cycles.target, cycles.target - 1].map(describe));
+        edgeCacheFor(res, incomplete, 300);
         res.json({
             footballSeason: seasons.footballSeasonYear(now),
             statsYears: seasons.statsYears(now),
             defaultPortalCycle: cycles.defaultCycle,
             targetPortalCycle: cycles.target,
             minEntriesToSwitch: PORTAL_MIN_ENTRIES,
-            portalCycles: await Promise.all([cycles.target, cycles.target - 1].map(describe))
+            portalCycles
         });
     } catch (error) {
         sendError(res, '/api/seasons', error, 'Failed to resolve seasons');
@@ -422,7 +425,8 @@ app.get('/api/teams', async (req, res) => {
     try {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const directory = await getDirectory(year);
-        edgeCache(res, 3600);
+        // The built-in list is a fallback; do not let the CDN hold it for long.
+        edgeCacheFor(res, directory.source !== 'cfbd', 3600);
         res.json({
             season: year,
             count: directory.names.length,
@@ -441,19 +445,14 @@ app.get('/api/transfers', async (req, res) => {
         const year = seasons.parseYear(req.query.year, cycles.defaultCycle);
         const transfers = await getTransfers(year);
 
-        // Calculate totals
-        let totalPlayersOut = 0;
-        let totalPlayersIn = 0;
-        for (const team of Object.values(transfers.teams)) {
-            totalPlayersOut += team.playersOut.length;
-            totalPlayersIn += team.playersIn.length;
-        }
+        // Totals leave out withdrawn players (the lists still carry them).
+        const totals = totalsFor(transfers.teams);
 
-        edgeCache(res, transfers.enriched ? 300 : 30, 3600);
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
         res.json({
             teams: transfers.teams,
-            totalPlayers: totalPlayersOut,
-            totalMovement: totalPlayersOut + totalPlayersIn,
+            totalPlayers: totals.totalPlayers,
+            totalMovement: totals.totalMovement,
             lastUpdated: new Date(transfers.loadedAt).toISOString(),
             season: year,
             cycle: {
@@ -489,13 +488,14 @@ app.get('/api/transfers/:team', async (req, res) => {
         const transfers = await getTransfers(year);
         const teamData = transfers.teams[teamName] || { playersOut: [], playersIn: [] };
 
-        edgeCache(res, 300, 3600);
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
         res.json({
             team: teamName,
             info: directory.teams[teamName],
             season: year,
             ...teamData,
-            netChange: teamData.playersIn.length - teamData.playersOut.length
+            // Withdrawn players are not counted, matching what the apps show.
+            netChange: activeCounts(teamData).netChange
         });
     } catch (error) {
         sendError(res, '/api/transfers/:team', error, 'Failed to fetch team data');
@@ -556,7 +556,7 @@ app.get('/api/data-quality', async (req, res) => {
                 withdrawn: countStatus('Withdrawn'),
                 withBio: out.filter(p => p.bio).length
             },
-            overridesActive: RETURNED_TO_TEAM,
+            overridesActive: RETURNED_TO_TEAM.filter(r => r.year === year),
             flags: {
                 stillInPortalCount: stillInPortal.length,
                 stillInPortalTopRated: stillInPortal.slice(0, 50),
@@ -583,14 +583,17 @@ app.get('/api/season', async (req, res) => {
         // Portal activity is attached when it can be loaded; the season data
         // is still returned if it cannot.
         let portal = null;
+        let degraded = false;
         try {
             const cycles = await resolveCycles();
+            degraded = cycles.degraded;
             portal = portalSummaryByTeam(await getTransfers(cycles.defaultCycle));
         } catch (error) {
+            degraded = true;
             console.warn(`⚠️ Season summary without portal data: ${error.message}`);
         }
 
-        edgeCache(res, 3600, 24 * 3600);
+        edgeCacheFor(res, degraded, 3600, 24 * 3600);
         res.json({
             ...seasonData.seasonSummary(model, portal),
             lastUpdated: new Date(cacheLoadedAt(`season:${year}`) || Date.now()).toISOString()
@@ -617,20 +620,26 @@ app.get('/api/team/:team', async (req, res) => {
         }
 
         const school = cfbdSchool(directory, teamName);
+        let degraded = false;
         const [advancedRows, portal] = await Promise.all([
             cached(`advancedTeam:${teamName}:${year}`, 6 * HOUR, () =>
                 fetchFromCFBD(`/stats/season/advanced?year=${year}&team=${encodeURIComponent(school)}`)
             ).catch(error => {
+                degraded = true;
                 console.warn(`⚠️ No advanced stats for ${teamName}: ${error.message}`);
                 return null;
             }),
             (async () => {
                 const cycles = await resolveCycles();
+                if (cycles.degraded) degraded = true;
                 return portalSummaryByTeam(await getTransfers(cycles.defaultCycle))[teamName] || null;
-            })().catch(() => null)
+            })().catch(() => {
+                degraded = true;
+                return null;
+            })
         ]);
 
-        edgeCache(res, 3600, 24 * 3600);
+        edgeCacheFor(res, degraded, 3600, 24 * 3600);
         res.json(seasonData.teamDetail(model, teamName, {
             advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
             portal
@@ -687,10 +696,12 @@ app.get('/api/players/search', async (req, res) => {
         const current = await searchPlayersInSeason(query, season);
         let rows = Array.isArray(current) ? current : [];
         let truncated = rows.length >= SEARCH_SOURCE_CAP;
+        let degraded = false;
 
         if (rows.length < SEARCH_FEW_RESULTS) {
             // A failed second lookup still leaves the current players to show.
             const everyone = await searchPlayers(query).catch(error => {
+                degraded = true;
                 console.warn(`⚠️ Past-player search failed for "${query}": ${error.message}`);
                 return [];
             });
@@ -706,7 +717,7 @@ app.get('/api/players/search', async (req, res) => {
             season
         });
 
-        edgeCache(res, 6 * 3600, 24 * 3600);
+        edgeCacheFor(res, degraded, 6 * 3600, 24 * 3600);
         res.json({
             query,
             season,
@@ -765,11 +776,7 @@ app.get('/api/player', async (req, res) => {
         }));
 
         // A lookup that failed is retried soon rather than cached for hours.
-        if (statsIncomplete) {
-            edgeCache(res, 60, 300);
-        } else {
-            edgeCache(res, 6 * 3600, 24 * 3600);
-        }
+        edgeCacheFor(res, statsIncomplete, 6 * 3600, 24 * 3600);
         res.json({
             player: {
                 id: player.id != null ? String(player.id) : null,
@@ -861,17 +868,30 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
             return res.status(404).json({ error: 'Team not found', team: req.params.team });
         }
 
-        const teamPlayers = await cached(`advancedPlayers:${teamName}:${year}`, STATS_TTL, async () => {
-            const school = encodeURIComponent(cfbdSchool(directory, teamName));
-            // Fetch PPA (Predicted Points Added) and usage stats
-            const [ppaData, usageData] = await Promise.all([
-                fetchFromCFBD(`/ppa/players/season?team=${school}&year=${year}`).catch(() => []),
-                fetchFromCFBD(`/player/usage?team=${school}&year=${year}`).catch(() => [])
-            ]);
-            return mergeAdvancedStats(ppaData, usageData, teamName, year);
-        });
+        // If either CFBD call fails the result is marked incomplete: it is kept
+        // in memory and cached by the CDN only briefly.
+        const advanced = await cached(
+            `advancedPlayers:${teamName}:${year}`,
+            result => (result.incomplete ? 30 * 1000 : STATS_TTL),
+            async () => {
+                const school = encodeURIComponent(cfbdSchool(directory, teamName));
+                let incomplete = false;
+                const orEmpty = error => {
+                    incomplete = true;
+                    console.warn(`⚠️ Advanced stats call failed for ${teamName}: ${error.message}`);
+                    return [];
+                };
+                // Fetch PPA (Predicted Points Added) and usage stats
+                const [ppaData, usageData] = await Promise.all([
+                    fetchFromCFBD(`/ppa/players/season?team=${school}&year=${year}`).catch(orEmpty),
+                    fetchFromCFBD(`/player/usage?team=${school}&year=${year}`).catch(orEmpty)
+                ]);
+                return { players: mergeAdvancedStats(ppaData, usageData, teamName, year), incomplete };
+            }
+        );
+        const teamPlayers = advanced.players;
 
-        edgeCache(res, 1800, 6 * 3600);
+        edgeCacheFor(res, advanced.incomplete, 1800, 6 * 3600);
         res.json({
             team: teamName,
             year: year,
