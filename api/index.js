@@ -13,6 +13,7 @@ const { groupPlayerStats, mergeAdvancedStats } = require('../lib/playerStats');
 const { cacheSecondsFor } = require('../lib/cachePolicy');
 const { loadUsage, usageTTL } = require('../lib/cfbdUsage');
 const offseason = require('../lib/offseason');
+const history = require('../lib/history');
 const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('../lib/transfers');
 
 const app = express();
@@ -36,6 +37,14 @@ const PLAYER_TTL = 24 * HOUR;         // player search results
 const COLD_TTL = 24 * HOUR;           // coaches, recruiting, returning production
 const FROZEN_TTL = 7 * 24 * HOUR;     // recruiting classes already signed
 const EMPTY_TTL = HOUR;               // an empty CFBD answer is asked again sooner
+
+// CDN cache lengths ([s-maxage, stale-while-revalidate] in seconds).
+const SEASON_EDGE = [3600, 24 * 3600];               // the season in progress
+const FROZEN_EDGE = [7 * 24 * 3600, 30 * 24 * 3600]; // completed seasons, past brackets
+const LIVE_EDGE = [900, 3600];                       // a playoff bracket being played
+
+// CFBD's transfer portal data starts with the 2021 cycle.
+const FIRST_PORTAL_CYCLE = 2021;
 
 // The target cycle becomes the default once the source lists this many entries.
 const PORTAL_MIN_ENTRIES = Number(process.env.PORTAL_MIN_ENTRIES) || 25;
@@ -160,7 +169,9 @@ function getRosterIndex(season) {
 
 // Transfer feed for one cycle, organised by team.
 function getTransfers(year) {
-    return cached(`transfers:${year}`, result => (result.enriched ? PORTAL_TTL : 30 * 1000), async () => {
+    // A completed cycle no longer changes, so it is kept for a day.
+    const fullTTL = year < seasons.targetPortalCycle() ? COLD_TTL : PORTAL_TTL;
+    return cached(`transfers:${year}`, result => (result.enriched ? fullTTL : 30 * 1000), async () => {
         const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
 
         // Bios come from the roster of the season the player just finished.
@@ -273,10 +284,15 @@ function portalSummaryByTeam(transfers) {
 }
 
 // Records, polls, ratings, team stats and games for one season, combined.
+// `model.incomplete` is true when any CFBD call failed; such a model is never
+// given the long cache a completed season otherwise gets.
 function getSeasonModel(year) {
-    return cached(`season:${year}`, SEASON_TTL, async () => {
+    const keep = model => (year < seasons.footballSeasonYear() && !model.incomplete ? COLD_TTL : SEASON_TTL);
+    return cached(`season:${year}`, keep, async () => {
         const directory = await getDirectory(year);
+        let failures = 0;
         const load = (endpoint, options) => fetchFromCFBD(endpoint, options).catch(error => {
+            failures += 1;
             console.warn(`⚠️ ${endpoint} unavailable: ${error.message}`);
             return null;
         });
@@ -304,8 +320,36 @@ function getSeasonModel(year) {
         if (Object.values(datasets).every(rows => !rows)) {
             throw new Error(`No season data available from CFBD for ${year}`);
         }
-        return seasonData.buildSeasonModel(year, directory, datasets);
+        const model = seasonData.buildSeasonModel(year, directory, datasets);
+        model.incomplete = failures > 0;
+        return model;
     });
+}
+
+// The portal cycle that follows a season, summarised by team. A completed
+// season always pairs with the cycle after it (the 2024 season with the 2025
+// cycle); the season in progress uses the cycle being served now. Seasons
+// before CFBD's portal data have none (not a failure).
+async function portalForSeason(year) {
+    if (year < seasons.footballSeasonYear()) {
+        const cycle = year + 1;
+        if (cycle < FIRST_PORTAL_CYCLE) return { cycle: null, byTeam: null, degraded: false };
+        return { cycle, byTeam: portalSummaryByTeam(await getTransfers(cycle)), degraded: false };
+    }
+    const cycles = await resolveCycles();
+    return {
+        cycle: cycles.defaultCycle,
+        byTeam: portalSummaryByTeam(await getTransfers(cycles.defaultCycle)),
+        degraded: cycles.degraded
+    };
+}
+
+// Season-based answers: a completed season with everything loaded is frozen
+// at the CDN for a week; the season in progress for an hour; degraded ones
+// for a minute.
+function seasonEdgeCache(res, year, model, degraded) {
+    const frozen = year < seasons.footballSeasonYear() && !model.incomplete;
+    edgeCacheFor(res, degraded, ...(frozen ? FROZEN_EDGE : SEASON_EDGE));
 }
 
 function getTeamPlayerStats(directory, team, year) {
@@ -450,7 +494,7 @@ app.get('/', (req, res) => {
             'GET /api/teams - FBS teams with conference, colors and logos',
             'GET /api/season - Records, standings, polls, ratings and headline stats for every team',
             'GET /api/team/:team - One team: record, standing, ratings, ranked stats, schedule',
-            'GET /api/player?name=&team= - Player bio, career and season stats',
+            'GET /api/player?name=&team= - Player bio, career, season stats, recruiting and draft',
             'GET /api/players/search?q= - Find any player by name (current players first)',
             'GET /api/stats/:team - Player season stats for a team',
             'GET /api/advanced-stats/:team - Player PPA and usage for a team',
@@ -458,6 +502,10 @@ app.get('/', (req, res) => {
             'GET /api/recruiting?year= - High-school class for every FBS team, plus the top recruits',
             'GET /api/recruiting/:team?year= - One team\'s high-school class',
             'GET /api/coach/:id?team= - A head coach\'s career',
+            'GET /api/matchup?team1=&team2= - All-time series between two FBS teams',
+            'GET /api/playoffs?year= - College Football Playoff bracket for a season',
+            'GET /api/team/:team/conferences - A team\'s conference history',
+            'GET /api/draft/:team - NFL draft picks from a school, by year',
             'GET /api/career/:playerName?team= - Career history (legacy shape)',
             'GET /api/health - Health check with cache status and CFBD monthly quota'
         ]
@@ -712,14 +760,14 @@ app.get('/api/season', async (req, res) => {
             optional(getReturning(year + 1, model.directory), ENRICH_MS, `returning production ${year + 1}`)
         ]);
 
-        // Portal activity is attached when it can be loaded; the season data
-        // is still returned if it cannot.
+        // Portal activity (the cycle after this season) is attached when it
+        // can be loaded; the season data is still returned if it cannot.
         let portal = null;
         let degraded = false;
         try {
-            const cycles = await resolveCycles();
-            degraded = cycles.degraded;
-            portal = portalSummaryByTeam(await getTransfers(cycles.defaultCycle));
+            const loaded = await portalForSeason(year);
+            degraded = loaded.degraded;
+            portal = loaded.byTeam;
         } catch (error) {
             degraded = true;
             console.warn(`⚠️ Season summary without portal data: ${error.message}`);
@@ -735,7 +783,7 @@ app.get('/api/season', async (req, res) => {
             team.returningNext = brief(returningNext.value && returningNext.value[name]);
         }
 
-        edgeCacheFor(res, degraded, 3600, 24 * 3600);
+        seasonEdgeCache(res, year, model, degraded);
         res.json({
             ...summary,
             lastUpdated: new Date(cacheLoadedAt(`season:${year}`) || Date.now()).toISOString()
@@ -784,9 +832,9 @@ app.get('/api/team/:team', async (req, res) => {
                 return null;
             }),
             (async () => {
-                const cycles = await resolveCycles();
-                if (cycles.degraded) degraded = true;
-                return portalSummaryByTeam(await getTransfers(cycles.defaultCycle))[teamName] || null;
+                const loaded = await portalForSeason(year);
+                if (loaded.degraded) degraded = true;
+                return loaded.byTeam ? loaded.byTeam[teamName] || null : null;
             })().catch(() => {
                 degraded = true;
                 return null;
@@ -804,7 +852,7 @@ app.get('/api/team/:team', async (req, res) => {
             ? offseason.teamClass(recruiting.value.recruits, teamName, recruiting.value.classes)
             : null;
 
-        edgeCacheFor(res, degraded, 3600, 24 * 3600);
+        seasonEdgeCache(res, year, model, degraded);
         res.json({
             ...seasonData.teamDetail(model, teamName, {
                 advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
@@ -915,6 +963,139 @@ app.get('/api/coach/:id', async (req, res) => {
         res.json({ coach: offseason.coachProfile(match || row, directory.canonical), complete: !!match });
     } catch (error) {
         sendError(res, '/api/coach/:id', error, 'Failed to fetch coach');
+    }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HISTORY ENDPOINTS (matchups, playoff brackets, conferences, NFL draft)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const TEAM_HINT = 'Check /api/teams for valid team names';
+
+// Resolves a team name against the FBS directory; null when it isn't FBS.
+async function fbsTeam(raw) {
+    const directory = await getDirectory(seasons.footballSeasonYear());
+    const team = directory.canonical(String(raw || '').trim());
+    return { directory, team: directory.isFbs(team) ? team : null };
+}
+
+// One draft class, league-wide (about 260 picks), trimmed to the fields
+// served. Shared by every /api/player lookup for that year; a past draft never
+// changes and is kept for a week.
+function getDraftYear(year) {
+    const keep = year < history.latestDraftYear() ? FROZEN_TTL : COLD_TTL;
+    return cached(`draft:${year}`, rows => (rows.length ? keep : EMPTY_TTL), async () => {
+        const directory = await getDirectory(seasons.footballSeasonYear());
+        const rows = await fetchFromCFBD(`/draft/picks?year=${year}`);
+        return (Array.isArray(rows) ? rows : []).map(row => history.slimPick(row, directory.canonical));
+    });
+}
+
+// The all-time series between two FBS teams: record, streak, every game.
+// Usage: /api/matchup?team1=Alabama&team2=Auburn
+app.get('/api/matchup', async (req, res) => {
+    try {
+        const raw1 = queryString(req.query.team1);
+        const raw2 = queryString(req.query.team2);
+        if (!raw1 || !raw2) {
+            return res.status(400).json({ error: 'team1 and team2 are required', usage: '/api/matchup?team1=Alabama&team2=Auburn' });
+        }
+
+        const [first, second] = await Promise.all([fbsTeam(raw1), fbsTeam(raw2)]);
+        const unknown = [[raw1, first.team], [raw2, second.team]].filter(([, team]) => !team).map(([raw]) => raw);
+        if (unknown.length) {
+            return res.status(404).json({ error: 'Team not found', teams: unknown, suggestion: TEAM_HINT });
+        }
+        const team1 = first.team;
+        const team2 = second.team;
+        if (team1 === team2) {
+            return res.status(400).json({ error: 'team1 and team2 must be different teams' });
+        }
+
+        const directory = first.directory;
+        const school1 = encodeURIComponent(cfbdSchool(directory, team1));
+        const school2 = encodeURIComponent(cfbdSchool(directory, team2));
+        const row = await cached(`matchup:${team1}|${team2}`, COLD_TTL, () =>
+            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`));
+
+        // A new game is added at most weekly, so a day's cache is enough.
+        edgeCache(res, COLD_EDGE[0], 7 * 24 * 3600);
+        res.json(history.matchupSummary(row, team1, team2, directory.canonical));
+    } catch (error) {
+        sendError(res, '/api/matchup', error, 'Failed to fetch matchup');
+    }
+});
+
+// The College Football Playoff bracket for a season: seeds, every matchup
+// and result, and the champion.
+// Usage: /api/playoffs?year=2024 (defaults to the most recent season)
+app.get('/api/playoffs', async (req, res) => {
+    try {
+        const current = seasons.footballSeasonYear();
+        const year = seasons.parseYear(req.query.year, current);
+        if (year < history.FIRST_CFP_SEASON || year > current) {
+            return res.status(404).json({
+                error: 'No College Football Playoff for that season',
+                year,
+                seasons: { first: history.FIRST_CFP_SEASON, latest: current }
+            });
+        }
+
+        const directory = await getDirectory(current);
+        const row = await cached(`playoffs:${year}`, value => (value && value.status === 'completed' ? FROZEN_TTL : SEASON_TTL), () =>
+            fetchFromCFBD(`/playoffs/cfp?year=${year}`));
+        const bracket = history.playoffBracket(row, directory.canonical);
+        if (!bracket) {
+            return res.status(404).json({ error: 'No bracket for that season', year });
+        }
+
+        // A finished bracket never changes; one being played updates often.
+        const edge = bracket.status === 'completed' ? FROZEN_EDGE
+            : bracket.status === 'in_progress' ? LIVE_EDGE : SEASON_EDGE;
+        edgeCache(res, ...edge);
+        res.json(bracket);
+    } catch (error) {
+        sendError(res, '/api/playoffs', error, 'Failed to fetch playoff bracket');
+    }
+});
+
+// A team's conference history, most recent first.
+// Usage: /api/team/Texas/conferences
+app.get('/api/team/:team/conferences', async (req, res) => {
+    try {
+        const { directory, team } = await fbsTeam(safeDecode(req.params.team));
+        if (!team) {
+            return res.status(404).json({ error: 'Team not found', team: req.params.team, suggestion: TEAM_HINT });
+        }
+        const school = cfbdSchool(directory, team);
+        const rows = await cached(`conferences:${team}`, coldTTL, () =>
+            fetchFromCFBD(`/conferences/affiliations?team=${encodeURIComponent(school)}`));
+
+        edgeCache(res, ...FROZEN_EDGE);
+        res.json({ team, conferences: history.conferenceHistory(rows) });
+    } catch (error) {
+        sendError(res, '/api/team/:team/conferences', error, 'Failed to fetch conference history');
+    }
+});
+
+// Every NFL draft pick from a school: totals, first-rounders, picks by year.
+// Usage: /api/draft/Alabama
+app.get('/api/draft/:team', async (req, res) => {
+    try {
+        const { directory, team } = await fbsTeam(safeDecode(req.params.team));
+        if (!team) {
+            return res.status(404).json({ error: 'Team not found', team: req.params.team, suggestion: TEAM_HINT });
+        }
+        const school = cfbdSchool(directory, team);
+        const rows = await cached(`draftSchool:${team}`, coldTTL, () =>
+            fetchFromCFBD(`/draft/picks?school=${encodeURIComponent(school)}`));
+        const picks = (Array.isArray(rows) ? rows : []).map(row => history.slimPick(row, directory.canonical));
+
+        // Draft history changes once a year (late April).
+        edgeCache(res, ...COLD_EDGE);
+        res.json({ team, latestDraft: history.latestDraftYear(), ...history.draftHistory(picks) });
+    } catch (error) {
+        sendError(res, '/api/draft/:team', error, 'Failed to fetch draft history');
     }
 });
 
@@ -1033,6 +1214,14 @@ app.get('/api/player', async (req, res) => {
             ? Promise.all([firstYear, firstYear - 1].map(year => optional(getRecruits(year), ENRICH_MS, `recruits ${year}`)))
             : Promise.resolve(null);
 
+        // NFL draft badge, also loaded alongside the stats: the draft after the
+        // player's last college season, once that draft has been held.
+        const lastYear = career.length ? Math.max(...career.map(stint => stint.year)) : null;
+        const draftYear = lastYear ? lastYear + 1 : null;
+        const draftLoad = player.id != null && draftYear && draftYear <= history.latestDraftYear()
+            ? optional(getDraftYear(draftYear), ENRICH_MS, `draft ${draftYear}`)
+            : Promise.resolve(null);
+
         const seasonsWithStats = await Promise.all(recent.map(async stint => {
             let stats = null;
             try {
@@ -1072,6 +1261,13 @@ app.get('/api/player', async (req, res) => {
             }
         }
 
+        let draft = null;
+        const draftClass = await draftLoad;
+        if (draftClass) {
+            if (!draftClass.ok) statsIncomplete = true;
+            draft = history.findDraftPick(draftClass.value, player.id);
+        }
+
         // A lookup that failed is retried soon rather than cached for hours.
         edgeCacheFor(res, statsIncomplete, 6 * 3600, 24 * 3600);
         res.json({
@@ -1089,6 +1285,7 @@ app.get('/api/player', async (req, res) => {
                 hometown: player.hometown || null
             },
             recruiting,
+            draft,
             career: [...seasonsWithStats, ...career.slice(4).map(stint => ({ ...stint, stats: null }))]
         });
     } catch (error) {

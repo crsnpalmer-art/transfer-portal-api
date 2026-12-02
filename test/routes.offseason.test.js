@@ -164,6 +164,8 @@ test('/api/coach/:id without the career call still answers, cached briefly', qui
 }));
 
 // Enough CFBD data for /api/season and /api/team to build a healthy answer.
+// The season in progress (completed seasons are cached differently).
+const CURRENT = require('../lib/seasons').footballSeasonYear();
 const portalRows = Array.from({ length: 30 }, (_, i) => ({
     firstName: 'P', lastName: String(i), position: 'WR', origin: 'Texas', destination: 'Alabama',
     eligibility: 'Immediate', transferDate: '2026-01-05T00:00:00', rating: 0.9, stars: 4
@@ -175,7 +177,7 @@ const seasonUp = ({ returningThis = true, returningNext = false } = {}) => url =
     if (url.includes('/records?')) return [{ team: 'Alabama', year: 2026, conference: 'SEC', total: { games: 12, wins: 9, losses: 3, ties: 0 } }];
     if (url.includes('/stats/season/advanced')) return [];
     if (url.includes('/player/returning?year=')) {
-        const next = !url.includes(`year=${2026}`);
+        const next = !url.includes(`year=${CURRENT}`);
         if (next) return returningNext ? [{ season: 2027, team: 'Alabama', percentPPA: 0.5 }] : null;
         return returningThis ? [{ season: 2026, team: 'Alabama', percentPPA: 0.264, usage: 0.301 }] : null;
     }
@@ -188,7 +190,7 @@ const SEASON_LONG = 'public, s-maxage=3600, stale-while-revalidate=86400';
 
 test('/api/season: next season\'s returning production missing is not degraded', quiet(async () => {
     cfbd = seasonUp();
-    const res = await fetch(`${base}/api/season?year=2026`);
+    const res = await fetch(`${base}/api/season?year=${CURRENT}`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.teams.Alabama.returning.percentPPA, 0.264);
@@ -198,30 +200,30 @@ test('/api/season: next season\'s returning production missing is not degraded',
 
 test('/api/season: this season\'s returning production failing is degraded', quiet(async () => {
     cfbd = seasonUp({ returningThis: false });
-    const res = await fetch(`${base}/api/season?year=2026`);
+    const res = await fetch(`${base}/api/season?year=${CURRENT}`);
     assert.equal((await res.json()).teams.Alabama.returning, null);
     assert.equal(cacheOf(res), SHORT);
 }));
 
 test('/api/team: offseason fields attach, and a missing next season is not degraded', quiet(async () => {
     cfbd = seasonUp();
-    const res = await fetch(`${base}/api/team/Alabama?year=2026`);
+    const res = await fetch(`${base}/api/team/Alabama?year=${CURRENT}`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.coach.current.name, 'Kalen DeBoer');
     assert.equal(body.returningProduction.season.percentPPA, 0.264);
     assert.equal(body.returningProduction.next, null);
-    assert.equal(body.recruitingClass.year, 2027);
+    assert.equal(body.recruitingClass.year, CURRENT + 1);
     assert.equal(body.recruitingClass.commits, 2);
     assert.equal(cacheOf(res), SEASON_LONG);
     // Next season was asked for (and its absence tolerated above).
-    assert.ok(calls.some(u => u.includes('/player/returning?year=2027')));
+    assert.ok(calls.some(u => u.includes(`/player/returning?year=${CURRENT + 1}`)));
 }));
 
 test('/api/team: a failed coaches load leaves coach null and is degraded', quiet(async () => {
     const up = seasonUp();
     cfbd = url => (url.includes('/coaches?team=') ? null : up(url));
-    const res = await fetch(`${base}/api/team/Alabama?year=2026`);
+    const res = await fetch(`${base}/api/team/Alabama?year=${CURRENT}`);
     assert.equal(res.status, 200);
     assert.equal((await res.json()).coach, null);
     assert.equal(cacheOf(res), SHORT);

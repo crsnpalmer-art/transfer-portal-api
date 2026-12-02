@@ -22,16 +22,20 @@ All `GET` unless noted. Most take an optional `year` (a portal cycle).
 | `/api/transfers`, `/api/transfers/:team` | Transfer feed, all or one team |
 | `/api/data-quality` | Feed coverage diagnostics |
 | `/api/season`, `/api/team/:team` | Season summary and team page data. Team adds `coach`, `returningProduction` and `recruitingClass`; season adds `returning`/`returningNext` per team |
-| `/api/players/search`, `/api/player` | Player search and profile (profile includes high-school `recruiting` when CFBD has it) |
+| `/api/players/search`, `/api/player` | Player search and profile (profile includes high-school `recruiting` and an NFL `draft` pick when CFBD has them) |
 | `/api/career/:playerName` | A player's career |
 | `/api/stats/:team`, `/api/advanced-stats/:team`, `/api/roster/:team` | Team stats and roster |
 | `/api/recruiting?year=` | Every FBS team's high-school class and the top 50 recruits (defaults to the class signing now) |
 | `/api/recruiting/:team?year=` | One team's class: rank, totals, commits by position, recruits |
 | `/api/coach/:id?team=` | A head coach's career. This and last season's coaches resolve by id; earlier ones need `?team=` |
+| `/api/matchup?team1=&team2=` | All-time series between two FBS teams: record, streak, last meeting, every game |
+| `/api/playoffs?year=` | College Football Playoff bracket (2014 on): seeds, matchups, results, champion |
+| `/api/team/:team/conferences` | A team's conference history, most recent first |
+| `/api/draft/:team` | Every NFL draft pick from a school: totals, first-rounders, picks by year |
 | `POST /api/refresh` | Force a fresh transfer feed (see below) |
 | `/legal/terms`, `/legal/privacy` | Legal pages |
 
-Errors are `{ "error": "..." }` with no internal details.
+Errors are `{ "error": "..." }` with no internal details, never cached. A CFBD failure or timeout is a `503` with `Retry-After: 30`; anything else is a `500`.
 
 ## Behaviour worth knowing
 
@@ -46,6 +50,15 @@ Errors are `{ "error": "..." }` with no internal details.
   for 24 hours. On `/api/team` and `/api/season` each is optional: a slow
   or failed load leaves the field null and the response gets the 60-second
   degraded cache (`lib/offseason.js`).
+- **Completed seasons are frozen.** `/api/season?year=` and
+  `/api/team/:team?year=` for a season before the current one pair it with
+  the portal cycle that followed it (`year + 1`; none before 2021) and are
+  edge-cached for 7 days (stale up to 30) once every CFBD call succeeded.
+  Finished playoff brackets get the same; a bracket being played gets 15
+  minutes. Matchups, conference history and draft picks are kept for a day.
+- **Draft badge.** `/api/player` looks for the player (by CFBD athlete id) in
+  the draft after their last college season, loaded alongside the stats and
+  capped like the other optional enrichments.
 - **Class rankings before signing.** Until CFBD publishes team class
   rankings, `rankingSource` is `averageRating`: classes are ordered by
   average recruit rating, with fewer than five commits listed last.
