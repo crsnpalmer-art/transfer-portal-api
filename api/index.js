@@ -1,7 +1,9 @@
 const express = require('express');
 const cors = require('cors');
 
-const { fetchFromCFBD, cached, cacheLoadedAt, clearCached, withBudget, isConfigured } = require('../lib/cfbd');
+const { fetchFromCFBD, cached, cacheLoadedAt, expireCached, withBudget, isConfigured } = require('../lib/cfbd');
+const crypto = require('crypto');
+const { safeDecode, queryString } = require('../lib/params');
 const { LEGAL_URLS } = require('../lib/legal');
 const { buildTeamDirectory } = require('../lib/teams');
 const seasons = require('../lib/seasons');
@@ -474,7 +476,7 @@ app.get('/api/transfers/:team', async (req, res) => {
         const cycles = await resolveCycles();
         const year = seasons.parseYear(req.query.year, cycles.defaultCycle);
         const directory = await getDirectory(year);
-        const teamName = directory.canonical(decodeURIComponent(req.params.team));
+        const teamName = directory.canonical(safeDecode(req.params.team));
 
         if (!directory.isFbs(teamName)) {
             return res.status(404).json({
@@ -604,7 +606,7 @@ app.get('/api/team/:team', async (req, res) => {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const model = await getSeasonModel(year);
         const directory = model.directory;
-        const teamName = directory.canonical(decodeURIComponent(req.params.team));
+        const teamName = directory.canonical(safeDecode(req.params.team));
 
         if (!directory.isFbs(teamName)) {
             return res.status(404).json({
@@ -672,7 +674,7 @@ const SEARCH_FEW_RESULTS = 5;
 // Usage: /api/players/search?q=arch%20manning
 app.get('/api/players/search', async (req, res) => {
     try {
-        const query = String(req.query.q || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+        const query = String(queryString(req.query.q) || '').trim().replace(/\s+/g, ' ').slice(0, 60);
         if (players.normalizeName(query).replace(/ /g, '').length < 3) {
             return res.status(400).json({
                 error: 'Search needs at least 3 letters',
@@ -723,7 +725,7 @@ app.get('/api/players/search', async (req, res) => {
 // Usage: /api/player?name=Ty%20Simpson&team=Alabama
 app.get('/api/player', async (req, res) => {
     try {
-        const name = String(req.query.name || '').trim();
+        const name = String(queryString(req.query.name) || '').trim();
         if (name.length < 3) {
             return res.status(400).json({
                 error: 'Name parameter required',
@@ -731,7 +733,7 @@ app.get('/api/player', async (req, res) => {
             });
         }
 
-        const { directory, knownTeam, player, career } = await lookupPlayer(name, req.query.team);
+        const { directory, knownTeam, player, career } = await lookupPlayer(name, queryString(req.query.team));
         if (!player) {
             edgeCache(res, 3600);
             return res.status(404).json({ error: 'Player not found', name, team: knownTeam });
@@ -794,15 +796,16 @@ app.get('/api/player', async (req, res) => {
 // Usage: /api/career/Cam%20Calhoun?team=Alabama
 app.get('/api/career/:playerName', async (req, res) => {
     try {
-        const playerName = decodeURIComponent(req.params.playerName);
-        if (!req.query.team) {
+        const playerName = safeDecode(req.params.playerName);
+        const teamParam = queryString(req.query.team);
+        if (!teamParam) {
             return res.status(400).json({
                 error: 'Team parameter required',
                 usage: '/api/career/PlayerName?team=TeamName'
             });
         }
 
-        const { knownTeam, career } = await lookupPlayer(playerName, decodeURIComponent(req.query.team));
+        const { knownTeam, career } = await lookupPlayer(playerName, safeDecode(teamParam));
 
         edgeCache(res, 6 * 3600, 24 * 3600);
         res.json({
@@ -827,7 +830,7 @@ app.get('/api/stats/:team', async (req, res) => {
     try {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const directory = await getDirectory(year);
-        const teamName = directory.canonical(decodeURIComponent(req.params.team));
+        const teamName = directory.canonical(safeDecode(req.params.team));
 
         if (!directory.isFbs(teamName)) {
             return res.status(404).json({ error: 'Team not found', team: req.params.team });
@@ -852,7 +855,7 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
     try {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const directory = await getDirectory(year);
-        const teamName = directory.canonical(decodeURIComponent(req.params.team));
+        const teamName = directory.canonical(safeDecode(req.params.team));
 
         if (!directory.isFbs(teamName)) {
             return res.status(404).json({ error: 'Team not found', team: req.params.team });
@@ -885,7 +888,7 @@ app.get('/api/roster/:team', async (req, res) => {
     try {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
         const directory = await getDirectory(year);
-        const teamName = directory.canonical(decodeURIComponent(req.params.team));
+        const teamName = directory.canonical(safeDecode(req.params.team));
 
         if (!directory.isFbs(teamName)) {
             return res.status(404).json({
@@ -942,9 +945,25 @@ app.get('/api/roster/:team', async (req, res) => {
     }
 });
 
-// Force a fresh transfer feed. Limited to once a minute so it cannot be used
-// to run up CFBD calls.
+// True when the request carries `Authorization: Bearer <secret>`. Compared in
+// constant time so the secret cannot be guessed from response timing.
+function hasValidRefreshToken(req, secret) {
+    const match = /^Bearer (.+)$/.exec(req.get('authorization') || '');
+    if (!match) return false;
+    const given = crypto.createHash('sha256').update(match[1]).digest();
+    const wanted = crypto.createHash('sha256').update(secret).digest();
+    return crypto.timingSafeEqual(given, wanted);
+}
+
+// Force a fresh transfer feed. Needs REFRESH_SECRET (off when unset) and is
+// limited to once a minute so it cannot be used to run up CFBD calls.
 app.post('/api/refresh', async (req, res) => {
+    const secret = process.env.REFRESH_SECRET;
+    if (!secret) return res.status(404).json({ error: 'Not found' });
+    if (!hasValidRefreshToken(req, secret)) {
+        return res.status(401).json({ success: false, error: 'Unauthorized' });
+    }
+
     try {
         const now = Date.now();
         if (now - lastForcedRefresh < REFRESH_COOLDOWN_MS) {
@@ -955,8 +974,9 @@ app.post('/api/refresh', async (req, res) => {
         }
         lastForcedRefresh = now;
 
-        clearCached('portal:');
-        clearCached('transfers:');
+        // Expire rather than clear, so a CFBD outage still serves the last good feed.
+        expireCached('portal:');
+        expireCached('transfers:');
         const cycles = await resolveCycles();
         const transfers = await getTransfers(cycles.defaultCycle);
 
@@ -967,7 +987,8 @@ app.post('/api/refresh', async (req, res) => {
             teamCount: Object.keys(transfers.teams).length
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        console.error('Error in /api/refresh:', error);
+        res.status(500).json({ success: false, error: 'Refresh failed' });
     }
 });
 

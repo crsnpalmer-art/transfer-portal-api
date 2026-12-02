@@ -1,0 +1,66 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+    cached, expireCached, clearCached, setMaxCacheEntries, cacheSize, hasCached, withBudget
+} = require('../lib/cfbd');
+
+test.beforeEach(() => {
+    clearCached('');
+    setMaxCacheEntries(500);
+});
+
+const quiet = fn => async () => {
+    const warn = console.warn;
+    console.warn = () => {};
+    try { return await fn(); } finally { console.warn = warn; }
+};
+
+test('expireCached keeps the last good value when the reload fails', quiet(async () => {
+    await cached('t:a', 60000, async () => 'good');
+    expireCached('t:');
+    const value = await cached('t:a', 60000, async () => { throw new Error('CFBD down'); });
+    assert.equal(value, 'good');
+}));
+
+test('expireCached makes the next call reload', async () => {
+    await cached('t:b', 60000, async () => 'old');
+    expireCached('t:');
+    assert.equal(await cached('t:b', 60000, async () => 'new'), 'new');
+});
+
+test('expireCached only touches matching keys', async () => {
+    await cached('t:c', 60000, async () => 'one');
+    await cached('other:c', 60000, async () => 'two');
+    expireCached('t:');
+    assert.equal(await cached('other:c', 60000, async () => 'changed'), 'two');
+});
+
+test('the cache cap evicts the least recently used entries', async () => {
+    setMaxCacheEntries(3);
+    for (const k of ['k1', 'k2', 'k3']) await cached(k, 60000, async () => k);
+    await cached('k1', 60000, async () => 'x'); // touch k1
+    await cached('k4', 60000, async () => 'k4');
+    assert.equal(cacheSize(), 3);
+    assert.equal(hasCached('k1'), true);
+    assert.equal(hasCached('k2'), false);
+    assert.equal(hasCached('k4'), true);
+});
+
+test('the cache cap never evicts an entry with a load in flight', async () => {
+    setMaxCacheEntries(2);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const slow = cached('slow', 60000, async () => { await gate; return 'done'; });
+    await cached('f1', 60000, async () => 1);
+    await cached('f2', 60000, async () => 2);
+    await cached('f3', 60000, async () => 3);
+    assert.equal(hasCached('slow'), true);
+    release();
+    assert.equal(await slow, 'done');
+    assert.ok(cacheSize() <= 2);
+});
+
+test('withBudget works without a Vercel request context', async () => {
+    assert.equal(await withBudget(new Promise(() => {}), 10, 'fallback'), 'fallback');
+    assert.equal(await withBudget(Promise.resolve('fast'), 1000, 'fallback'), 'fast');
+});
