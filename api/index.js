@@ -305,6 +305,14 @@ function searchPlayers(name) {
     );
 }
 
+// Player search limited to one season's rosters (the current players).
+function searchPlayersInSeason(term, year) {
+    const key = term.toLowerCase();
+    return cached(`playerSearch:${year}:${key}`, PLAYER_TTL, () =>
+        fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(term)}&year=${year}`, { timeoutMs: 15000 })
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // API ENDPOINTS
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -335,6 +343,7 @@ app.get('/', (req, res) => {
             'GET /api/season - Records, standings, polls, ratings and headline stats for every team',
             'GET /api/team/:team - One team: record, standing, ratings, ranked stats, schedule',
             'GET /api/player?name=&team= - Player bio, career and season stats',
+            'GET /api/players/search?q= - Find any player by name (current players first)',
             'GET /api/stats/:team - Player season stats for a team',
             'GET /api/advanced-stats/:team - Player PPA and usage for a team',
             'GET /api/roster/:team - Team roster',
@@ -652,6 +661,63 @@ async function lookupPlayer(name, teamParam) {
         career: career.filter(stint => stint.year > latest - 7)
     };
 }
+
+// CFBD returns at most this many rows for one search.
+const SEARCH_SOURCE_CAP = 100;
+// Below this many current players, former players are searched as well.
+const SEARCH_FEW_RESULTS = 5;
+
+// Find players by name across college football, not only portal entries.
+// Current players come first; former players fill in when few are found.
+// Usage: /api/players/search?q=arch%20manning
+app.get('/api/players/search', async (req, res) => {
+    try {
+        const query = String(req.query.q || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+        if (players.normalizeName(query).replace(/ /g, '').length < 3) {
+            return res.status(400).json({
+                error: 'Search needs at least 3 letters',
+                usage: '/api/players/search?q=PlayerName'
+            });
+        }
+
+        const season = seasons.footballSeasonYear();
+        const directory = await getDirectory(season);
+        const current = await searchPlayersInSeason(query, season);
+        let rows = Array.isArray(current) ? current : [];
+        let truncated = rows.length >= SEARCH_SOURCE_CAP;
+
+        if (rows.length < SEARCH_FEW_RESULTS) {
+            // A failed second lookup still leaves the current players to show.
+            const everyone = await searchPlayers(query).catch(error => {
+                console.warn(`⚠️ Past-player search failed for "${query}": ${error.message}`);
+                return [];
+            });
+            if (Array.isArray(everyone)) {
+                truncated = truncated || everyone.length >= SEARCH_SOURCE_CAP;
+                rows = [...rows, ...everyone];
+            }
+        }
+
+        const results = players.buildSearchResults(rows, query, {
+            canonical: directory.canonical,
+            isFbs: directory.isFbs,
+            season
+        });
+
+        edgeCache(res, 6 * 3600, 24 * 3600);
+        res.json({
+            query,
+            season,
+            count: results.length,
+            // True when the source had more matches than it returns: a longer
+            // search will narrow it down.
+            truncated,
+            players: results
+        });
+    } catch (error) {
+        sendError(res, '/api/players/search', error, 'Failed to search players');
+    }
+});
 
 // Player bio, where they have played, and their stats for recent seasons.
 // Usage: /api/player?name=Ty%20Simpson&team=Alabama

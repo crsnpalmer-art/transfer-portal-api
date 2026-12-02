@@ -398,3 +398,83 @@ test('bioFromRoster: class year is never included (the source field is unreliabl
     const bio = bioFromRoster({ id: 7, year: 1, height: 72, weight: 200 }, 2025);
     assert.equal('classYear' in bio, false);
 });
+
+// ── Player directory search ──────────────────────────────────────────────────
+
+const { searchMatchRank, buildSearchResults } = require('../lib/players');
+
+const searchRow = (overrides = {}) => ({
+    id: '1', name: 'Arch Manning', team: 'Texas', position: 'QB', jersey: 16,
+    height: 76, weight: 222, hometown: 'New Orleans',
+    activeStartYear: 2023, activeEndYear: 2026,
+    teamStints: [{ team: 'Texas', startYear: 2023, endYear: 2026 }],
+    ...overrides
+});
+
+test('searchMatchRank: whole name, start of name, start of a word, elsewhere', () => {
+    assert.equal(searchMatchRank('Arch Manning', 'arch manning'), 0);
+    assert.equal(searchMatchRank('Arch Manning', 'arch'), 1);
+    assert.equal(searchMatchRank('Arch Manning', 'mann'), 2);
+    assert.equal(searchMatchRank('Zach Marchand', 'arch'), 3);
+});
+
+test('buildSearchResults: shapes one entry per player', () => {
+    const [player] = buildSearchResults([searchRow()], 'arch manning', { season: 2026 });
+    assert.deepEqual(player, {
+        id: '1', name: 'Arch Manning', position: 'QB', team: 'Texas', fbs: true,
+        jersey: 16, height: `6'4"`, weight: 222, hometown: 'New Orleans',
+        firstSeason: 2023, lastSeason: 2026, active: true
+    });
+});
+
+test('buildSearchResults: drops duplicates and rows without a name or team', () => {
+    const results = buildSearchResults([
+        searchRow(),
+        searchRow(),
+        searchRow({ id: '2', name: null }),
+        searchRow({ id: '3', team: null }),
+        null
+    ], 'arch', { season: 2026 });
+    assert.equal(results.length, 1);
+});
+
+test('buildSearchResults: current players first, then closest name, then FBS, then name', () => {
+    const rows = [
+        searchRow({ id: 'old', name: 'Jeremiah Smith', team: 'Ohio State', activeStartYear: 2010, activeEndYear: 2012 }),
+        searchRow({ id: 'fcs', name: 'Jeremiah Smith', team: 'Howard' }),
+        searchRow({ id: 'partial', name: 'Jeremiah Smithson', team: 'Texas' }),
+        searchRow({ id: 'fbs', name: 'Jeremiah Smith', team: 'Ohio State' })
+    ];
+    const results = buildSearchResults(rows, 'Jeremiah Smith', {
+        season: 2026,
+        isFbs: team => team !== 'Howard'
+    });
+    assert.deepEqual(results.map(p => p.id), ['fbs', 'fcs', 'partial', 'old']);
+    assert.equal(results[3].active, false);
+    assert.equal(results[1].fbs, false);
+});
+
+test('buildSearchResults: team names are canonicalised and the list is capped', () => {
+    const rows = Array.from({ length: 80 }, (_, i) => searchRow({ id: String(i), name: `Player ${String(i).padStart(2, '0')}`, team: 'Miami (FL)' }));
+    const results = buildSearchResults(rows, 'player', {
+        season: 2026,
+        canonical: name => (name === 'Miami (FL)' ? 'Miami' : name)
+    });
+    assert.equal(results.length, 50);
+    assert.equal(results[0].team, 'Miami');
+    assert.equal(results[0].name, 'Player 00');
+});
+
+test('buildSearchResults: missing numbers stay null and seasons fall back to stints', () => {
+    const [player] = buildSearchResults([searchRow({
+        jersey: null, height: null, weight: null, hometown: null, position: null,
+        activeStartYear: null, activeEndYear: null,
+        teamStints: [{ team: 'Texas', startYear: 2024, endYear: null }]
+    })], 'arch', { season: 2026 });
+    assert.equal(player.jersey, null);
+    assert.equal(player.height, null);
+    assert.equal(player.weight, null);
+    assert.equal(player.firstSeason, 2024);
+    assert.equal(player.lastSeason, 2026);
+    assert.equal(player.active, true);
+});
