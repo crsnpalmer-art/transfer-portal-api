@@ -67,10 +67,12 @@ test('the X-Powered-By header is not sent', quiet(async () => {
     assert.equal(res.headers.get('x-powered-by'), null);
 }));
 
-test('a failing route answers with the generic error only, never error.message', quiet(async () => {
+test('a CFBD outage is a 503 with the generic error only, never error.message', quiet(async () => {
     // Everything fails, so the transfer feed cannot load at all.
     const res = await fetch(`${base}/api/transfers`);
-    assert.equal(res.status, 500);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('retry-after'), '30');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
     const body = await res.json();
     assert.deepEqual(body, { error: 'Failed to fetch transfer data' });
     assert.ok(!JSON.stringify(body).includes('CFBD down'));

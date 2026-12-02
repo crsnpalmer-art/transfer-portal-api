@@ -226,3 +226,13 @@ test('/api/team: a failed coaches load leaves coach null and is degraded', quiet
     assert.equal((await res.json()).coach, null);
     assert.equal(cacheOf(res), SHORT);
 }));
+
+test('a bug in our own code (not a CFBD failure) stays a 500', quiet(async () => {
+    // A malformed coach index makes the route throw a TypeError of its own.
+    cfbd = url => (url.includes('/teams/fbs') ? TEAMS : url.includes('/coaches?minYear') ? { not: 'a list' } : null);
+    const res = await fetch(`${base}/api/coach/564`);
+    assert.equal(res.status, 500);
+    assert.equal(res.headers.get('retry-after'), null);
+    assert.equal(cacheOf(res), 'no-store');
+    assert.deepEqual(await res.json(), { error: 'Failed to fetch coach' });
+}));

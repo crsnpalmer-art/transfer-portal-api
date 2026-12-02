@@ -71,20 +71,20 @@ function edgeCacheFor(res, degraded, seconds, staleSeconds) {
 }
 
 // The detail goes to the server log only; clients get the generic message.
+// A CFBD failure or timeout (`error.upstream`, set by fetchFromCFBD) is a 503
+// with Retry-After so clients and the CDN treat it as temporary; anything else
+// is a 500. Neither is cached.
+const UPSTREAM_RETRY_AFTER_SECONDS = 30;
+const isUpstream = error => !!(error && error.upstream);
 function sendError(res, where, error, message) {
+    res.set('Cache-Control', 'no-store');
+    if (isUpstream(error)) {
+        console.error(`Upstream (CFBD) failure in ${where}:`, error);
+        res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
+        return res.status(503).json({ error: message });
+    }
     console.error(`Error in ${where}:`, error);
     res.status(500).json({ error: message });
-}
-
-// Like sendError, but a CFBD failure or timeout (`error.upstream`) is a 503
-// with Retry-After, so clients and the CDN treat it as temporary.
-const UPSTREAM_RETRY_AFTER_SECONDS = 30;
-function sendUpstreamError(res, where, error, message) {
-    if (!error || !error.upstream) return sendError(res, where, error, message);
-    console.error(`Upstream failure in ${where}:`, error);
-    res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
-    res.set('Cache-Control', 'no-store');
-    res.status(503).json({ error: message });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -856,7 +856,7 @@ app.get('/api/recruiting', async (req, res) => {
                 .slice(0, 50)
         });
     } catch (error) {
-        sendUpstreamError(res, '/api/recruiting', error, 'Failed to fetch recruiting data');
+        sendError(res, '/api/recruiting', error, 'Failed to fetch recruiting data');
     }
 });
 
@@ -875,7 +875,7 @@ app.get('/api/recruiting/:team', async (req, res) => {
         edgeCacheFor(res, degraded || recruits.length === 0, ...COLD_EDGE);
         res.json({ team, year, ...offseason.teamClass(recruits, team, classes) });
     } catch (error) {
-        sendUpstreamError(res, '/api/recruiting/:team', error, 'Failed to fetch recruiting data');
+        sendError(res, '/api/recruiting/:team', error, 'Failed to fetch recruiting data');
     }
 });
 
@@ -1306,7 +1306,8 @@ app.post('/api/refresh', async (req, res) => {
         });
     } catch (error) {
         console.error('Error in /api/refresh:', error);
-        res.status(500).json({ success: false, error: 'Refresh failed' });
+        if (isUpstream(error)) res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
+        res.status(isUpstream(error) ? 503 : 500).json({ success: false, error: 'Refresh failed' });
     }
 });
 
