@@ -1,14 +1,16 @@
 # Transfer Portal API
 
-Backend API for the Transfer Portal iOS app. Provides real-time NCAA Football transfer portal data for all 134 FBS teams.
+Backend API for the Transfer Portal iOS app. Provides real-time NCAA Football transfer portal data for all 136 FBS teams.
 
 Also used by the website (`ncaatransferportal.app`). Express app in
 `api/index.js`, deployed on Vercel.
 
 ## Data source
 
-College Football Data API (CFBD). Responses are cached in memory (at most
-500 entries, least recently used dropped first) and at Vercel's edge.
+College Football Data API (CFBD). Responses are cached in memory across two
+isolated LRU pools (`core` capped at 500 entries for shared datasets; `user`
+capped at 1,000 entries for searches and per-team/year lookups) and at Vercel's
+edge.
 
 ## Endpoints
 
@@ -35,7 +37,7 @@ All `GET` unless noted. Most take an optional `year` (a portal cycle).
 | `POST /api/refresh` | Force a fresh transfer feed (see below) |
 | `/legal/terms`, `/legal/privacy` | Legal pages |
 
-Errors are `{ "error": "..." }` with no internal details, never cached. A CFBD failure or timeout is a `503` with `Retry-After: 30`; anything else is a `500`.
+Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (not-found lookups on `/api/player` and `/api/coach/:id` are cached briefly at the edge to absorb bot misses). A CFBD failure or timeout is a `503` with `Retry-After: 30`; anything else is a `500`.
 
 ## Behaviour worth knowing
 
@@ -54,8 +56,8 @@ Errors are `{ "error": "..." }` with no internal details, never cached. A CFBD f
   `/api/team/:team?year=` for a season before the current one pair it with
   the portal cycle that followed it (`year + 1`; none before 2021) and are
   edge-cached for 7 days (stale up to 30) once every CFBD call succeeded.
-  Finished playoff brackets get the same; a bracket being played gets 15
-  minutes. Matchups, conference history and draft picks are kept for a day.
+  Finished playoff brackets and conference history get 7 days; a bracket being played gets 15
+  minutes. Matchups and draft picks are kept for a day.
 - **Draft badge.** `/api/player` looks for the player (by CFBD athlete id) in
   the draft after their last college season, loaded alongside the stats and
   capped like the other optional enrichments.

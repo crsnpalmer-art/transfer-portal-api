@@ -95,3 +95,14 @@ test('after a failed reload the stale value is kept without retrying for a while
     assert.equal(await cached('t:stale', 60000, failing), 'good');
     assert.equal(loads, 1);
 }));
+
+test('a cold-miss upstream error backs off briefly instead of hammering CFBD', async () => {
+    let loads = 0;
+    const upstreamErr = Object.assign(new Error('CFBD down'), { upstream: true });
+    const failing = async () => { loads += 1; throw upstreamErr; };
+    await assert.rejects(cached('t:cold-err', 60000, failing), /CFBD down/);
+    await assert.rejects(cached('t:cold-err', 60000, failing), /CFBD down/);
+    assert.equal(loads, 1);
+    expireCached('t:');
+    assert.equal(await cached('t:cold-err', 60000, async () => 'recovered'), 'recovered');
+});

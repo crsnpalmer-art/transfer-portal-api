@@ -21,9 +21,15 @@ test('teamCoaches names the current coach and counts only seasons with games', (
     assert.deepEqual(history.map(c => c.name), ['Nick Saban', 'Old Coach']);
 });
 
-test('teamCoaches before CFBD adds next season keeps the latest coach', () => {
+test('teamCoaches before CFBD adds next season keeps the latest coach and caps historical years', () => {
     assert.equal(o.teamCoaches(ALABAMA_COACHES, 'Alabama', 2027).current.name, 'Kalen DeBoer');
-    assert.equal(o.teamCoaches(ALABAMA_COACHES, 'Alabama', 2023).current.name, 'Nick Saban');
+    const hist2023 = o.teamCoaches(ALABAMA_COACHES, 'Alabama', 2023);
+    assert.equal(hist2023.current.name, 'Nick Saban');
+    assert.deepEqual(hist2023.history.map(c => c.name), ['Old Coach']);
+    const hist2022 = o.teamCoaches(ALABAMA_COACHES, 'Alabama', 2022);
+    assert.equal(hist2022.current.name, 'Nick Saban');
+    assert.equal(hist2022.current.lastYear, 2022);
+    assert.deepEqual(hist2022.current.record, { wins: 11, losses: 2, ties: 0, seasons: 1 });
     assert.deepEqual(o.teamCoaches(null, 'Alabama', 2026), { current: null, history: [] });
 });
 

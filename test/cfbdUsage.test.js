@@ -37,12 +37,20 @@ test('a missing half is reported and cached briefly', () => {
 });
 
 test('loadUsage keeps a half answer and throws when both calls fail', async () => {
-    const half = await loadUsage(async path => {
-        if (path === '/info') return INFO;
-        throw new Error('down');
-    });
-    assert.equal(half.quota.used, 2465);
-    assert.equal(half.degraded, true);
+    const warn = console.warn;
+    const warnings = [];
+    console.warn = msg => warnings.push(msg);
+    try {
+        const half = await loadUsage(async path => {
+            if (path === '/info') return INFO;
+            throw new Error('down');
+        });
+        assert.equal(half.quota.used, 2465);
+        assert.equal(half.degraded, true);
+        assert.ok(warnings.some(w => w.includes('/info/usage')));
 
-    await assert.rejects(loadUsage(async () => { throw new Error('down'); }), /down/);
+        await assert.rejects(loadUsage(async () => { throw new Error('down'); }), /down/);
+    } finally {
+        console.warn = warn;
+    }
 });

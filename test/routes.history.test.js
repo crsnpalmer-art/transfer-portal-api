@@ -90,11 +90,11 @@ test('/api/season for a completed season uses the cycle after it and is frozen',
     assert.equal(cacheOf(res), FROZEN);
 }));
 
-test('/api/season for a completed season with a failed CFBD call is not frozen', quiet(async () => {
+test('/api/season for a completed season with a failed CFBD call is not frozen and uses short degraded cache', quiet(async () => {
     cfbd = seasonUp({ '/ratings/sp?': null });
     const res = await fetch(`${base}/api/season?year=${PAST}`);
     assert.equal(res.status, 200);
-    assert.equal(cacheOf(res), SEASON);
+    assert.equal(cacheOf(res), SHORT);
 }));
 
 test('/api/season before the portal existed asks for no portal data', quiet(async () => {
@@ -262,12 +262,17 @@ test('/api/player adds the draft badge from the draft after the last season', qu
     assert.equal(cacheOf(res), 'public, s-maxage=21600, stale-while-revalidate=86400');
 }));
 
-test('/api/player with the draft load failing leaves draft null and is degraded', quiet(async () => {
+test('/api/player with the draft load failing leaves draft null and keeps moderate 30m cache', quiet(async () => {
     cfbd = playerUp({ draft: null });
     const res = await fetch(`${base}/api/player?name=Kadyn%20Proctor&team=Alabama`);
     assert.equal(res.status, 200);
     assert.equal((await res.json()).draft, null);
-    assert.equal(cacheOf(res), SHORT);
+    assert.equal(cacheOf(res), 'public, s-maxage=1800, stale-while-revalidate=21600');
+}));
+
+test('/api/playoffs returns 404 for out-of-range explicit years like 1999', quiet(async () => {
+    const res = await fetch(`${base}/api/playoffs?year=1999`);
+    assert.equal(res.status, 404);
 }));
 
 test('/api/player for a player still in college asks for no draft', quiet(async () => {

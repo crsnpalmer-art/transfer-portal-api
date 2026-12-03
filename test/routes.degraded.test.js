@@ -95,11 +95,22 @@ test('/api/teams from CFBD keeps the long cache', quiet(async () => {
     assert.equal(cacheOf(res), 'public, s-maxage=3600, stale-while-revalidate=43200');
 }));
 
-test('/api/advanced-stats with failed CFBD calls is cached briefly', quiet(async () => {
-    const res = await fetch(`${base}/api/advanced-stats/Alabama`);
-    assert.equal(res.status, 200);
-    assert.equal((await res.json()).playerCount, 0);
-    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+test('/api/advanced-stats returns 503 when both CFBD calls fail, and caches briefly when only one fails', quiet(async () => {
+    const bothDown = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal(bothDown.status, 503);
+    assert.equal(bothDown.headers.get('retry-after'), '30');
+    assert.equal(cacheOf(bothDown), 'no-store');
+
+    clearCached();
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/ppa/players/season')) return [{ id: 1, name: 'A B', averagePPA: { all: 1 } }];
+        return null; // /player/usage fails
+    };
+    const partial = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal(partial.status, 200);
+    assert.equal((await partial.json()).playerCount, 1);
+    assert.equal(cacheOf(partial), 'public, s-maxage=60, stale-while-revalidate=300');
 }));
 
 test('/api/advanced-stats keeps the normal cache when both calls work', quiet(async () => {
@@ -114,12 +125,16 @@ test('/api/advanced-stats keeps the normal cache when both calls work', quiet(as
     assert.equal(cacheOf(res), 'public, s-maxage=1800, stale-while-revalidate=21600');
 }));
 
-test('/api/advanced-stats does not hold a failed result for the full in-memory TTL', quiet(async () => {
+test('/api/advanced-stats does not hold a partial result for the full in-memory TTL', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/ppa/players/season')) return [];
+        return null; // /player/usage fails -> partial result
+    };
     const res = await fetch(`${base}/api/advanced-stats/Alabama`);
+    assert.equal(res.status, 200);
     assert.equal((await res.json()).playerCount, 0);
-    // CFBD recovers: the next request must reload instead of reusing the empty result.
-    // (The loader keeps it for 30 seconds at most, so recovery is checked by
-    // expiring the entry the way time passing would.)
+    // CFBD recovers: the next request must reload instead of reusing the partial result.
     const { expireCached } = require('../lib/cfbd');
     expireCached('advancedPlayers:');
     cfbd = url => {
@@ -396,4 +411,79 @@ test('non-FBS entrants cost no extra CFBD calls', quiet(async () => {
         portalRow('Gus', 'Side', 'Montana', 'Idaho')
     ]);
     assert.equal(withNonFbs, fbsOnly);
+}));
+
+// ── Audit regression tests ───────────────────────────────────────────────────
+
+test('withdrawn self-transfers and returnees never leak into playersIn', quiet(async () => {
+    const { RETURNED_TO_TEAM } = require('../lib/transfers');
+    const entry = RETURNED_TO_TEAM[0];
+    const [first, ...rest] = entry.name.split(' ');
+    const teams = [
+        { id: 333, school: 'Alabama', conference: 'SEC' },
+        { id: 2, school: 'Auburn', conference: 'SEC' }
+    ];
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return teams;
+        if (url.includes('/player/portal')) {
+            return [
+                portalRow('Sam', 'Roe', 'Alabama', 'Alabama', 'Withdrawn'),
+                portalRow(first, rest.join(' '), entry.team, 'Auburn', 'Immediate')
+            ];
+        }
+        return null;
+    };
+    const body = await (await fetch(`${base}/api/transfers?year=${entry.year}`)).json();
+    assert.equal((body.teams.Alabama.playersIn || []).length, 0);
+    assert.equal((body.teams.Auburn && body.teams.Auburn.playersIn || []).length, 0);
+    assert.equal(body.teams.Alabama.playersOut.every(p => p.status === 'Withdrawn' && p.destination === null), true);
+}));
+
+test('/api/player skips /stats/player/season for non-FBS stints', quiet(async () => {
+    const urls = [];
+    cfbd = url => {
+        urls.push(url);
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/search')) {
+            return [{
+                id: 77, name: 'Fay Fcs', team: 'Montana State', position: 'WR',
+                teamStints: [{ team: 'Montana State', startYear: 2024, endYear: 2025 }]
+            }];
+        }
+        return [];
+    };
+    const res = await fetch(`${base}/api/player?name=Fay%20Fcs&team=Montana%20State`);
+    assert.equal(res.status, 200);
+    assert.ok(!urls.some(u => u.includes('/stats/player/season')), `unexpected stats calls: ${urls.join(', ')}`);
+}));
+
+test('POST /api/refresh returns 503 + no-store when CFBD outage serves stale cache', quiet(async () => {
+    process.env.REFRESH_SECRET = 'test-secret';
+    try {
+        cfbd = url => {
+            if (url.includes('/teams/fbs')) return TEAMS;
+            if (url.includes('/player/portal')) return [portalRow('Pat', 'Lee', 'Alabama', null)];
+            return null;
+        };
+        assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+        // Now CFBD goes down; refresh must NOT report 200 OK.
+        cfbd = () => null;
+        const res = await fetch(`${base}/api/refresh`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer test-secret' }
+        });
+        assert.equal(res.status, 503);
+        assert.equal(cacheOf(res), 'no-store');
+        assert.equal(res.headers.get('retry-after'), '30');
+    } finally {
+        delete process.env.REFRESH_SECRET;
+    }
+}));
+
+test('unmatched routes return JSON 404 with no-store', quiet(async () => {
+    const res = await fetch(`${base}/api/does-not-exist`);
+    assert.equal(res.status, 404);
+    assert.equal(cacheOf(res), 'no-store');
+    assert.match(res.headers.get('content-type') || '', /application\/json/);
+    assert.deepEqual(await res.json(), { error: 'Not found' });
 }));
