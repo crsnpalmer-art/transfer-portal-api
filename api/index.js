@@ -225,6 +225,7 @@ function getTransfers(year) {
             return teams[name];
         };
 
+        const nonFbsEntries = [];
         let matched = 0;
         let latestEntryDate = null;
 
@@ -255,11 +256,19 @@ function getTransfers(year) {
                 bio: bio
             };
 
-            if (fromTeam && directory.isFbs(fromTeam)) {
+            const fromFbs = !!fromTeam && directory.isFbs(fromTeam);
+            const toFbs = !!toTeam && directory.isFbs(toTeam);
+            if (fromFbs) {
                 teamEntry(fromTeam).playersOut.push({ ...playerData, from: null, destination: toTeam });
             }
-            if (toTeam && directory.isFbs(toTeam)) {
+            if (toFbs) {
                 teamEntry(toTeam).playersIn.push({ ...playerData, from: fromTeam, destination: null });
+            }
+            // Neither school is FBS (FCS, D2, D3, JUCO): kept out of `teams` so every
+            // team list and count stays FBS-only. A row with no origin has no stable
+            // player identity (`<origin>-<name>`), so it is left out.
+            if (!fromFbs && !toFbs && fromTeam) {
+                nonFbsEntries.push({ ...playerData, from: null, destination: toTeam });
             }
         }
 
@@ -268,6 +277,7 @@ function getTransfers(year) {
         return {
             year,
             teams,
+            nonFbsEntries,
             entries: rows.length,
             latestEntryDate,
             enriched: !!rosterIndex,
@@ -674,6 +684,9 @@ app.get('/api/transfers', async (req, res) => {
         edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
         res.json({
             teams: transfers.teams,
+            // Added in 2.1: portal players outside FBS on both ends. Optional for clients;
+            // `teams` and every total stay FBS-only.
+            nonFbsEntries: transfers.nonFbsEntries || [],
             totalPlayers: totals.totalPlayers,
             totalMovement: totals.totalMovement,
             lastUpdated: new Date(transfers.loadedAt).toISOString(),

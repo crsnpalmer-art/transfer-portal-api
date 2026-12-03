@@ -305,3 +305,95 @@ test('/api/player and /api/career reject names that are only punctuation or too 
         assert.equal(res.status, 400, path);
     }
 }));
+
+// ── Non-FBS portal entrants ──────────────────────────────────────────────────
+
+test('/api/transfers lists non-FBS-only players in nonFbsEntries and keeps teams FBS-only', quiet(async () => {
+    const teams = [...TEAMS, { id: 1, school: 'Auburn', conference: 'SEC' }];
+    const rows = [
+        portalRow('Pat', 'Lee', 'Alabama', 'Auburn'),            // FBS -> FBS
+        portalRow('Ace', 'Up', 'Montana State', 'Alabama'),      // non-FBS -> FBS
+        portalRow('Dee', 'Down', 'Auburn', 'Montana'),           // FBS -> non-FBS
+        portalRow('Fay', 'Fcs', 'Montana State', null),          // non-FBS, still in the portal
+        portalRow('Gus', 'Side', 'Montana', 'Idaho'),            // non-FBS -> non-FBS
+        portalRow('Hal', 'Back', 'Idaho', 'Idaho'),              // non-FBS self-transfer
+        portalRow('Ivy', 'Out', 'Ferris State', null, 'Withdrawn'),
+        portalRow('Jo', 'Nowhere', null, null)                   // no origin: no identity
+    ];
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return teams;
+        if (url.includes('/player/portal')) return rows;
+        return null;
+    };
+    const body = await (await fetch(`${base}/api/transfers`)).json();
+
+    // `teams` is exactly what it was before: FBS schools only, FBS counts only.
+    assert.deepEqual(Object.keys(body.teams).sort(), ['Alabama', 'Auburn']);
+    assert.deepEqual(body.teams.Alabama.playersOut.map(p => p.lastName), ['Lee']);
+    assert.deepEqual(body.teams.Alabama.playersIn.map(p => p.lastName), ['Up']);
+    assert.deepEqual(body.teams.Auburn.playersIn.map(p => p.lastName), ['Lee']);
+    assert.deepEqual(body.teams.Auburn.playersOut.map(p => p.lastName), ['Down']);
+    // Totals are unchanged: players leaving FBS (Lee, Down) and all FBS movement.
+    assert.equal(body.totalPlayers, 2);
+    assert.equal(body.totalMovement, 4);
+
+    const byName = Object.fromEntries(body.nonFbsEntries.map(p => [p.lastName, p]));
+    assert.deepEqual(Object.keys(byName).sort(), ['Back', 'Fcs', 'Out', 'Side']);
+    assert.equal(byName.Fcs.status, 'Entered');
+    assert.equal(byName.Fcs.origin, 'Montana State');
+    assert.equal(byName.Fcs.destination, null);
+    assert.equal(byName.Side.status, 'Committed');
+    assert.equal(byName.Side.destination, 'Idaho');
+    assert.equal(byName.Back.status, 'Withdrawn');
+    assert.equal(byName.Back.destination, null);
+    assert.equal(byName.Out.status, 'Withdrawn');
+
+    // Shaped like the team lists' player entries.
+    for (const key of ['name', 'firstName', 'lastName', 'position', 'rating', 'stars', 'year',
+        'transferDate', 'status', 'origin', 'destination', 'playerId', 'bio']) {
+        assert.ok(key in byName.Fcs, `missing ${key}`);
+    }
+    assert.equal(byName.Fcs.name, 'Fay Fcs');
+    assert.equal(byName.Fcs.year, null);
+    assert.equal(byName.Fcs.bio, null);
+
+    // Nobody listed under a team is repeated in nonFbsEntries.
+    const inTeams = new Set();
+    for (const team of Object.values(body.teams)) {
+        for (const p of [...team.playersIn, ...team.playersOut]) inTeams.add(p.name);
+    }
+    assert.ok(body.nonFbsEntries.every(p => !inTeams.has(p.name)));
+}));
+
+test('/api/transfers with only FBS rows has an empty nonFbsEntries', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/portal')) return [portalRow('Pat', 'Lee', 'Alabama', null)];
+        return null;
+    };
+    const body = await (await fetch(`${base}/api/transfers`)).json();
+    assert.deepEqual(body.nonFbsEntries, []);
+    assert.equal(body.teams.Alabama.playersOut.length, 1);
+}));
+
+test('non-FBS entrants cost no extra CFBD calls', quiet(async () => {
+    const countCalls = async portalRows => {
+        clearCached();
+        const calls = [];
+        cfbd = url => {
+            calls.push(url);
+            if (url.includes('/teams/fbs')) return TEAMS;
+            if (url.includes('/player/portal')) return portalRows;
+            return null;
+        };
+        await fetch(`${base}/api/transfers`);
+        return calls.length;
+    };
+    const fbsOnly = await countCalls([portalRow('Pat', 'Lee', 'Alabama', null)]);
+    const withNonFbs = await countCalls([
+        portalRow('Pat', 'Lee', 'Alabama', null),
+        portalRow('Fay', 'Fcs', 'Montana State', null),
+        portalRow('Gus', 'Side', 'Montana', 'Idaho')
+    ]);
+    assert.equal(withNonFbs, fbsOnly);
+}));
