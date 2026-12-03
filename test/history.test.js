@@ -113,6 +113,7 @@ test('playoffBracket handles an unselected bracket and bad input', () => {
     assert.equal(scheduled.champion, null);
     assert.deepEqual(scheduled.participants, []);
     assert.equal(history.playoffBracket(null), null);
+    assert.equal(history.playoffBracket([]), null);
 });
 
 // ── Conference history ───────────────────────────────────────────────────────

@@ -764,6 +764,7 @@ app.get('/api/data-quality', async (req, res) => {
                 teams: out.filter(p => p.name === name).map(p => p.team)
             }));
 
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
         res.json({
             generatedAt: new Date().toISOString(),
             dataLastUpdated: new Date(transfers.loadedAt).toISOString(),
@@ -1066,9 +1067,11 @@ app.get('/api/matchup', async (req, res) => {
         }
 
         const directory = first.directory;
-        const school1 = encodeURIComponent(cfbdSchool(directory, team1));
-        const school2 = encodeURIComponent(cfbdSchool(directory, team2));
-        const row = await cached(`matchup:${team1}|${team2}`, COLD_TTL, () =>
+        // Sort the pair so (Alabama, Auburn) and (Auburn, Alabama) share one cache entry and one CFBD call.
+        const [a, b] = [team1, team2].sort();
+        const school1 = encodeURIComponent(cfbdSchool(directory, a));
+        const school2 = encodeURIComponent(cfbdSchool(directory, b));
+        const row = await cached(`matchup:${a}|${b}`, COLD_TTL, () =>
             fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), USER_POOL);
 
         // A new game is added at most weekly, so a day's cache is enough.

@@ -33,6 +33,12 @@ test('teamCoaches picks the later hire when the job changed mid-season', () => {
         { id: 2, firstName: 'Interim', lastName: 'Coach', hireDate: '2026-10-15', seasons: [season('X', 2026, 6, 3, 3)] }
     ];
     assert.equal(o.teamCoaches(rows, 'X', 2026).current.name, 'Interim Coach');
+
+    const withNull = [
+        { id: 1, firstName: 'Unknown', lastName: 'Date', hireDate: null, seasons: [season('X', 2026, 6, 2, 4)] },
+        { id: 2, firstName: 'Dated', lastName: 'Hire', hireDate: '2026-10-15', seasons: [season('X', 2026, 6, 3, 3)] }
+    ];
+    assert.equal(o.teamCoaches(withNull, 'X', 2026).current.name, 'Dated Hire');
 });
 
 test('coachProfile joins consecutive seasons at one school into stints', () => {
