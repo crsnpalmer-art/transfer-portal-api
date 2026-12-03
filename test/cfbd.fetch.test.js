@@ -61,3 +61,27 @@ test('an unreachable CFBD is marked upstream', quiet(async () => {
     await assert.rejects(fetchFromCFBD('/teams/fbs'), error => error.upstream === true);
     assert.equal(calls, 1);
 }));
+
+test('low-priority calls hold at most two slots, and a normal call is never stuck behind them', quiet(async () => {
+    const pending = [];
+    handler = () => new Promise(resolve => pending.push(resolve));
+    const respond = () => pending.shift()(new Response('[]', { status: 200 }));
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+
+    const slow = [1, 2, 3, 4].map(i => fetchFromCFBD(`/roster?year=${i}`, { priority: 'low' }));
+    await tick();
+    assert.equal(calls, 2);
+
+    const needed = fetchFromCFBD('/records?year=2025');
+    await tick();
+    assert.equal(calls, 3);
+
+    // Finish everything in arrival order; the queued low calls then run.
+    while (calls < 5 || pending.length) {
+        if (pending.length) respond();
+        await tick();
+    }
+    assert.deepEqual(await needed, []);
+    for (const call of slow) assert.deepEqual(await call, []);
+    assert.equal(calls, 5);
+}));

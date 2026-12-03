@@ -159,7 +159,7 @@ async function resolveCycles(now = new Date()) {
 function getRosterIndex(season) {
     return cached(`rosterIndex:${season}`, ROSTER_INDEX_TTL, async () => {
         const directory = await getDirectory(season);
-        const roster = await fetchFromCFBD(`/roster?year=${season}`, { timeoutMs: 25000 });
+        const roster = await fetchFromCFBD(`/roster?year=${season}`, { timeoutMs: 25000, priority: 'low' });
         if (!Array.isArray(roster) || roster.length === 0) {
             throw new Error(`CFBD returned no roster for ${season}`);
         }
@@ -167,10 +167,44 @@ function getRosterIndex(season) {
     });
 }
 
+// Where one portal row goes and what state it is in. CFBD's "eligibility"
+// field is the portal STATUS (Immediate / Withdrawn / TBD / PendingAppeal),
+// not a class year: a withdrawal wins, otherwise a destination means
+// committed, otherwise the player is still in the portal. A row whose
+// destination is the school they left is a player who went back: withdrawn,
+// and not an incoming transfer.
+function classifyTransfer(transfer, directory, year) {
+    const fromTeam = directory.canonical(transfer.origin);
+    let toTeam = directory.canonical(transfer.destination);
+    const playerName = `${transfer.firstName} ${transfer.lastName}`;
+
+    let status;
+    if (transfer.eligibility === 'Withdrawn') {
+        status = 'Withdrawn';
+    } else if (fromTeam && toTeam && fromTeam === toTeam) {
+        status = 'Withdrawn';
+        toTeam = null;
+    } else if (toTeam) {
+        status = 'Committed';
+    } else {
+        status = 'Entered';
+    }
+
+    // Manual correction for players CFBD never flagged as returned.
+    if (isKnownReturnee(playerName, fromTeam, year)) {
+        status = 'Withdrawn';
+    }
+    return { fromTeam, toTeam, playerName, status };
+}
+
+// A completed cycle no longer changes, so it is kept for a day.
+function transfersTTL(year) {
+    return year < seasons.targetPortalCycle() ? COLD_TTL : PORTAL_TTL;
+}
+
 // Transfer feed for one cycle, organised by team.
 function getTransfers(year) {
-    // A completed cycle no longer changes, so it is kept for a day.
-    const fullTTL = year < seasons.targetPortalCycle() ? COLD_TTL : PORTAL_TTL;
+    const fullTTL = transfersTTL(year);
     return cached(`transfers:${year}`, result => (result.enriched ? fullTTL : 30 * 1000), async () => {
         const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
 
@@ -195,27 +229,7 @@ function getTransfers(year) {
         let latestEntryDate = null;
 
         for (const transfer of rows) {
-            const fromTeam = directory.canonical(transfer.origin);
-            const toTeam = directory.canonical(transfer.destination);
-            const playerName = `${transfer.firstName} ${transfer.lastName}`;
-
-            // CFBD's "eligibility" field is the portal STATUS (Immediate /
-            // Withdrawn / TBD / PendingAppeal), not a class year. Derive a real
-            // status from it: a withdrawal wins, otherwise a destination means
-            // committed, otherwise the player is still in the portal.
-            let status;
-            if (transfer.eligibility === 'Withdrawn') {
-                status = 'Withdrawn';
-            } else if (toTeam) {
-                status = 'Committed';
-            } else {
-                status = 'Entered';
-            }
-
-            // Manual correction for players CFBD never flagged as returned.
-            if (isKnownReturnee(playerName, fromTeam, year)) {
-                status = 'Withdrawn';
-            }
+            const { fromTeam, toTeam, playerName, status } = classifyTransfer(transfer, directory, year);
 
             const rosterRow = rosterIndex ? players.matchRosterPlayer(rosterIndex, fromTeam, transfer) : null;
             const bio = rosterRow ? players.bioFromRoster(rosterRow, rosterSeason) : null;
@@ -260,6 +274,27 @@ function getTransfers(year) {
             matched,
             loadedAt: Date.now()
         };
+    });
+}
+
+// Per-team portal counts for one cycle, built from the portal feed alone. The
+// season pages only need counts and ratings, so this never waits on (or
+// downloads) the 30,000-row roster that /api/transfers uses for bios.
+function getPortalSummary(year) {
+    return cached(`portalSummary:${year}`, transfersTTL(year), async () => {
+        const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
+        const teams = {};
+        const teamEntry = name => {
+            if (!teams[name]) teams[name] = { playersOut: [], playersIn: [] };
+            return teams[name];
+        };
+        for (const transfer of Array.isArray(rows) ? rows : []) {
+            const { fromTeam, toTeam, status } = classifyTransfer(transfer, directory, year);
+            const entry = { status, rating: convertRatingToScale(transfer.rating) };
+            if (fromTeam && directory.isFbs(fromTeam)) teamEntry(fromTeam).playersOut.push(entry);
+            if (toTeam && directory.isFbs(toTeam)) teamEntry(toTeam).playersIn.push(entry);
+        }
+        return portalSummaryByTeam({ year, teams });
     });
 }
 
@@ -318,7 +353,10 @@ function getSeasonModel(year) {
 
         const datasets = { records, rankings, sp, fpi, elo, talent, teamStats, games };
         if (Object.values(datasets).every(rows => !rows)) {
-            throw new Error(`No season data available from CFBD for ${year}`);
+            const error = new Error(`No season data available from CFBD for ${year}`);
+            // Every call failed: an outage (503), not a bug.
+            error.upstream = failures > 0;
+            throw error;
         }
         const model = seasonData.buildSeasonModel(year, directory, datasets);
         model.incomplete = failures > 0;
@@ -334,12 +372,12 @@ async function portalForSeason(year) {
     if (year < seasons.footballSeasonYear()) {
         const cycle = year + 1;
         if (cycle < FIRST_PORTAL_CYCLE) return { cycle: null, byTeam: null, degraded: false };
-        return { cycle, byTeam: portalSummaryByTeam(await getTransfers(cycle)), degraded: false };
+        return { cycle, byTeam: await getPortalSummary(cycle), degraded: false };
     }
     const cycles = await resolveCycles();
     return {
         cycle: cycles.defaultCycle,
-        byTeam: portalSummaryByTeam(await getTransfers(cycles.defaultCycle)),
+        byTeam: await getPortalSummary(cycles.defaultCycle),
         degraded: cycles.degraded
     };
 }
@@ -413,7 +451,8 @@ function getRecruits(year) {
         const directory = await getDirectory(seasons.footballSeasonYear());
         const rows = await fetchFromCFBD(`/recruiting/players?year=${year}&classification=HighSchool`, {
             timeoutMs: RECRUITS_TIMEOUT_MS,
-            timeoutRetries: 1
+            timeoutRetries: 1,
+            priority: 'low'
         });
         return (Array.isArray(rows) ? rows : []).map(row => offseason.slimRecruit(row, directory.canonical));
     });
@@ -450,19 +489,31 @@ function getReturning(year, directory = null) {
     });
 }
 
+// Cache entries keyed by what people type go in their own pool (see lib/cfbd.js).
+const USER_POOL = { pool: 'user' };
+
+// Longest player name or search accepted.
+const MAX_NAME_LENGTH = 60;
+
+// A name with at least three letters once punctuation and suffixes are
+// dropped, so "..." or "Jr." never reaches CFBD or shares a cache entry.
+function usableName(name) {
+    return players.normalizeName(name).replace(/ /g, '').length >= 3;
+}
+
 function searchPlayers(name) {
     const key = players.normalizeName(name);
     return cached(`playerSearch:${key}`, PLAYER_TTL, () =>
-        fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(name)}`, { timeoutMs: 15000 })
-    );
+        fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(name)}`, { timeoutMs: 15000 }),
+    USER_POOL);
 }
 
 // Player search limited to one season's rosters (the current players).
 function searchPlayersInSeason(term, year) {
-    const key = term.toLowerCase();
+    const key = players.normalizeName(term);
     return cached(`playerSearch:${year}:${key}`, PLAYER_TTL, () =>
-        fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(term)}&year=${year}`, { timeoutMs: 15000 })
-    );
+        fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(term)}&year=${year}`, { timeoutMs: 15000 }),
+    USER_POOL);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -797,17 +848,19 @@ app.get('/api/season', async (req, res) => {
 app.get('/api/team/:team', async (req, res) => {
     try {
         const year = seasons.parseYear(req.query.year, seasons.footballSeasonYear());
-        const model = await getSeasonModel(year);
-        const directory = model.directory;
-        const teamName = directory.canonical(safeDecode(req.params.team));
-
-        if (!directory.isFbs(teamName)) {
+        // Check the team against the (one-call) directory before the season's
+        // eleven CFBD calls, so a bad name costs nothing.
+        const teamDirectory = await getDirectory(year);
+        const teamName = teamDirectory.canonical(safeDecode(req.params.team));
+        if (!teamDirectory.isFbs(teamName)) {
             return res.status(404).json({
                 error: 'Team not found',
                 team: req.params.team,
                 suggestion: 'Check /api/teams for valid team names'
             });
         }
+        const model = await getSeasonModel(year);
+        const directory = model.directory;
 
         const school = cfbdSchool(directory, teamName);
         let degraded = false;
@@ -1016,7 +1069,7 @@ app.get('/api/matchup', async (req, res) => {
         const school1 = encodeURIComponent(cfbdSchool(directory, team1));
         const school2 = encodeURIComponent(cfbdSchool(directory, team2));
         const row = await cached(`matchup:${team1}|${team2}`, COLD_TTL, () =>
-            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`));
+            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), USER_POOL);
 
         // A new game is added at most weekly, so a day's cache is enough.
         edgeCache(res, COLD_EDGE[0], 7 * 24 * 3600);
@@ -1133,8 +1186,8 @@ const SEARCH_FEW_RESULTS = 5;
 // Usage: /api/players/search?q=arch%20manning
 app.get('/api/players/search', async (req, res) => {
     try {
-        const query = String(queryString(req.query.q) || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-        if (players.normalizeName(query).replace(/ /g, '').length < 3) {
+        const query = String(queryString(req.query.q) || '').trim().replace(/\s+/g, ' ').slice(0, MAX_NAME_LENGTH);
+        if (!usableName(query)) {
             return res.status(400).json({
                 error: 'Search needs at least 3 letters',
                 usage: '/api/players/search?q=PlayerName'
@@ -1186,8 +1239,8 @@ app.get('/api/players/search', async (req, res) => {
 // Usage: /api/player?name=Ty%20Simpson&team=Alabama
 app.get('/api/player', async (req, res) => {
     try {
-        const name = String(queryString(req.query.name) || '').trim();
-        if (name.length < 3) {
+        const name = String(queryString(req.query.name) || '').trim().replace(/\s+/g, ' ');
+        if (!usableName(name) || name.length > MAX_NAME_LENGTH) {
             return res.status(400).json({
                 error: 'Name parameter required',
                 usage: '/api/player?name=PlayerName&team=TeamName'
@@ -1298,7 +1351,13 @@ app.get('/api/player', async (req, res) => {
 // Usage: /api/career/Cam%20Calhoun?team=Alabama
 app.get('/api/career/:playerName', async (req, res) => {
     try {
-        const playerName = safeDecode(req.params.playerName);
+        const playerName = String(safeDecode(req.params.playerName) || '').trim().replace(/\s+/g, ' ');
+        if (!usableName(playerName) || playerName.length > MAX_NAME_LENGTH) {
+            return res.status(400).json({
+                error: 'Player name must have 3 to 60 characters',
+                usage: '/api/career/PlayerName?team=TeamName'
+            });
+        }
         const teamParam = queryString(req.query.team);
         if (!teamParam) {
             return res.status(400).json({
@@ -1492,6 +1551,7 @@ app.post('/api/refresh', async (req, res) => {
         // Expire rather than clear, so a CFBD outage still serves the last good feed.
         expireCached('portal:');
         expireCached('transfers:');
+        expireCached('portalSummary:');
         const cycles = await resolveCycles();
         const transfers = await getTransfers(cycles.defaultCycle);
 

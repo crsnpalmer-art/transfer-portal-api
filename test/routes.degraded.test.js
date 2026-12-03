@@ -230,3 +230,78 @@ test('health reports the CFBD quota, and still answers when CFBD is down', quiet
         delete process.env.CFBD_API_KEY;
     }
 }));
+
+// ── Quota and reliability hotfixes ───────────────────────────────────────────
+
+test('a player whose destination is the school they left is withdrawn, not an incoming transfer', quiet(async () => {
+    const teams = [...TEAMS, { id: 1, school: 'Auburn', conference: 'SEC' }];
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return teams;
+        if (url.includes('/player/portal')) {
+            return [portalRow('Sam', 'Roe', 'Alabama', 'Alabama'), portalRow('Pat', 'Lee', 'Alabama', 'Auburn')];
+        }
+        return null;
+    };
+    const body = await (await fetch(`${base}/api/transfers`)).json();
+    const out = body.teams.Alabama.playersOut;
+    assert.equal(out.find(p => p.lastName === 'Roe').status, 'Withdrawn');
+    assert.equal((body.teams.Alabama.playersIn || []).length, 0);
+    assert.equal(body.teams.Auburn.playersIn.length, 1);
+    assert.equal(body.totalPlayers, 1);
+}));
+
+test('/api/season and /api/team build portal counts without downloading rosters', quiet(async () => {
+    const urls = [];
+    cfbd = url => {
+        urls.push(url);
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/portal')) return [portalRow('Pat', 'Lee', 'Alabama', null)];
+        if (url.includes('/records')) return [{ team: 'Alabama', total: { wins: 10, losses: 2 } }];
+        return null;
+    };
+    const season = await fetch(`${base}/api/season`);
+    assert.equal(season.status, 200);
+    const team = await fetch(`${base}/api/team/Alabama`);
+    assert.equal(team.status, 200);
+    assert.ok(urls.some(u => u.includes('/player/portal')));
+    assert.ok(!urls.some(u => u.includes('/roster')), 'no roster download');
+}));
+
+test('/api/team for an unknown team answers 404 before any season call', quiet(async () => {
+    const urls = [];
+    cfbd = url => {
+        urls.push(url);
+        return url.includes('/teams/fbs') ? TEAMS : null;
+    };
+    const res = await fetch(`${base}/api/team/Not%20A%20Team`);
+    assert.equal(res.status, 404);
+    assert.ok(urls.every(u => u.includes('/teams/fbs')), urls.join(', '));
+}));
+
+test('a full CFBD outage on /api/season and /api/team is a 503, not a 500', quiet(async () => {
+    for (const path of ['/api/season', '/api/team/Alabama']) {
+        const res = await fetch(`${base}${path}`);
+        assert.equal(res.status, 503, path);
+        assert.equal(res.headers.get('retry-after'), '30');
+    }
+}));
+
+test('?year[toString]=1 falls back to the default year instead of a 500', quiet(async () => {
+    const res = await fetch(`${base}/api/years?year[toString]=1`);
+    assert.notEqual(res.status, 500);
+    const season = await fetch(`${base}/api/season?year[toString]=1`);
+    assert.notEqual(season.status, 500);
+}));
+
+test('/api/player and /api/career reject names that are only punctuation or too long', quiet(async () => {
+    for (const path of [
+        '/api/player?name=...',
+        '/api/player?name=Jr.',
+        `/api/player?name=${'a'.repeat(61)}`,
+        '/api/career/...?team=Alabama',
+        `/api/career/${'a'.repeat(61)}?team=Alabama`
+    ]) {
+        const res = await fetch(`${base}${path}`);
+        assert.equal(res.status, 400, path);
+    }
+}));

@@ -112,3 +112,11 @@ test('parseYear: only a bare four-digit year is accepted', () => {
     assert.equal(parseYear(' 2025 ', 1999, now), 2025);
     assert.equal(parseYear(2027, 1999, now), 2027);
 });
+
+test('parseYear: object and repeated params fall back instead of throwing', () => {
+    const now = new Date(Date.UTC(2026, 11, 3));
+    assert.equal(parseYear({ toString: '1' }, 2026, now), 2026);
+    assert.equal(parseYear({}, 2026, now), 2026);
+    assert.equal(parseYear(['2024', '2025'], 2026, now), 2024);
+    assert.equal(parseYear([{ x: 1 }], 2026, now), 2026);
+});

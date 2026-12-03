@@ -64,3 +64,34 @@ test('withBudget works without a Vercel request context', async () => {
     assert.equal(await withBudget(new Promise(() => {}), 10, 'fallback'), 'fallback');
     assert.equal(await withBudget(Promise.resolve('fast'), 1000, 'fallback'), 'fast');
 });
+
+test('a flood of user-pool entries never evicts core datasets', async () => {
+    setMaxCacheEntries(3);
+    await cached('season:2025', 60000, async () => 'core');
+    for (let i = 0; i < 10; i++) {
+        await cached(`playerSearch:${i}`, 60000, async () => i, { pool: 'user' });
+    }
+    assert.equal(hasCached('season:2025'), true);
+    assert.equal(cacheSize('user'), 3);
+    assert.equal(hasCached('playerSearch:9'), true);
+    assert.equal(hasCached('playerSearch:0'), false);
+});
+
+test('clearCached and expireCached reach the user pool too', async () => {
+    await cached('u:a', 60000, async () => 'old', { pool: 'user' });
+    expireCached('u:');
+    assert.equal(await cached('u:a', 60000, async () => 'new', { pool: 'user' }), 'new');
+    clearCached('u:');
+    assert.equal(hasCached('u:a'), false);
+});
+
+test('after a failed reload the stale value is kept without retrying for a while', quiet(async () => {
+    await cached('t:stale', 60000, async () => 'good');
+    expireCached('t:');
+    let loads = 0;
+    const failing = async () => { loads += 1; throw new Error('CFBD down'); };
+    assert.equal(await cached('t:stale', 60000, failing), 'good');
+    assert.equal(await cached('t:stale', 60000, failing), 'good');
+    assert.equal(await cached('t:stale', 60000, failing), 'good');
+    assert.equal(loads, 1);
+}));
