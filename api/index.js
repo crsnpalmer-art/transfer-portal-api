@@ -5,6 +5,7 @@ const { fetchFromCFBD, cached, cacheLoadedAt, cacheVersion, expireCached, withBu
 const crypto = require('crypto');
 const { safeDecode, queryString } = require('../lib/params');
 const { LEGAL_URLS } = require('../lib/legal');
+const { imageConfig } = require('../lib/images');
 const { buildTeamDirectory } = require('../lib/teams');
 const seasons = require('../lib/seasons');
 const players = require('../lib/players');
@@ -649,7 +650,8 @@ app.get('/api/seasons', async (req, res) => {
             defaultPortalCycle: cycles.defaultCycle,
             targetPortalCycle: cycles.target,
             minEntriesToSwitch: PORTAL_MIN_ENTRIES,
-            portalCycles
+            portalCycles,
+            images: imageConfig()
         });
     } catch (error) {
         sendError(res, '/api/seasons', error, 'Failed to resolve seasons');
@@ -669,11 +671,17 @@ app.get('/api/teams', async (req, res) => {
         const directory = await getDirectory(year);
         // The built-in list is a fallback; do not let the CDN hold it for long.
         edgeCacheFor(res, directory.source !== 'cfbd', 3600);
+        const images = imageConfig();
+        const teamsList = directory.names.map(name => {
+            const team = directory.teams[name];
+            return images.teamLogos ? team : { ...team, logo: null, logoDark: null };
+        });
         res.json({
             season: year,
             count: directory.names.length,
             source: directory.source,
-            teams: directory.names.map(name => directory.teams[name])
+            images,
+            teams: teamsList
         });
     } catch (error) {
         sendError(res, '/api/teams', error, 'Failed to list teams');

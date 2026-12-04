@@ -81,6 +81,11 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 | `CFBD_API_KEY` | Required. CFBD bearer token. |
 | `REFRESH_SECRET` | Enables `POST /api/refresh` (send `Authorization: Bearer <secret>`). Unset means the endpoint returns 404. |
 | `PORTAL_MIN_ENTRIES` | Optional. Entries a new cycle needs before it becomes the default (25). |
+| `ENABLE_TEAM_LOGOS` | Optional. Default `true`. Set `false` to disable team logos remotely across clients. |
+| `ENABLE_PLAYER_HEADSHOTS` | Optional. Default `true`. Set `false` to disable player headshots remotely across clients. |
+| `TEAM_LOGO_TEMPLATE` | Optional. URL template for team logos containing `{id}` (overrides default CDN). |
+| `TEAM_LOGO_DARK_TEMPLATE` | Optional. URL template for dark-background team logos containing `{id}`. |
+| `PLAYER_HEADSHOT_TEMPLATE` | Optional. URL template for player headshots containing `{id}`. |
 | `PORT` | Local port for `npm run dev` (3001). |
 
 ## Development
