@@ -35,6 +35,8 @@ All `GET` unless noted. Most take an optional `year` (a portal cycle).
 | `/api/team/:team/conferences` | A team's conference history, most recent first |
 | `/api/draft/:team` | Every NFL draft pick from a school: totals, first-rounders, picks by year |
 | `POST /api/refresh` | Force a fresh transfer feed (see below) |
+| `POST /api/push/register`, `DELETE /api/push/register/:deviceId` | Register or remove an iOS device's APNs token and alert preferences |
+| `GET`/`POST /api/push/poll`, `GET`/`POST /api/push/digests` | Vercel Cron jobs (every 10 min / hourly, see `vercel.json`): snapshot diffing with a 2-poll flap guard, shrink guard and store lock; digests plus catch-up summaries of alerts held for quiet hours or the daily cap. `Authorization: Bearer $CRON_SECRET`; dry-run unless `ENABLE_PUSH=true` |
 | `/legal/terms`, `/legal/privacy` | Legal pages |
 
 Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (not-found lookups on `/api/player` and `/api/coach/:id` are cached briefly at the edge to absorb bot misses). A CFBD failure or timeout is a `503` with `Retry-After: 30`; anything else is a `500`.
@@ -86,6 +88,13 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 | `TEAM_LOGO_TEMPLATE` | Optional. URL template for team logos containing `{id}` (overrides default CDN). |
 | `TEAM_LOGO_DARK_TEMPLATE` | Optional. URL template for dark-background team logos containing `{id}`. |
 | `PLAYER_HEADSHOT_TEMPLATE` | Optional. URL template for player headshots containing `{id}`. |
+| `ALLOWED_ORIGINS` | Optional. Comma-separated extra browser origins allowed by CORS (native iOS needs none). |
+| `RATE_LIMIT_MAX`, `SEARCH_RATE_LIMIT_MAX` | Optional. Per-IP requests/min caps (defaults: `120` general, `30` lookup/search). |
+| `INTERNAL_API_KEY` | Optional. Requests carrying a matching `x-portal-internal-key` header (the website's server) skip the per-IP rate limits. Set the same value on the web project. |
+| `ENABLE_PUSH` | Optional. Default `false` (safe kill switch). Set `true` alongside APNs keys to send live pushes. `features.push` in `/api/seasons` and `/api/teams` is true only when this, the APNs keys and Upstash are all set. |
+| `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY`, `APNS_BUNDLE_ID` | Required for live APNs pushes (Apple `.p8` auth key, team ID, bundle ID). |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL`, `KV_REST_API_TOKEN` from a Vercel Storage–linked Upstash database) | Required for push in production (push routes answer 503 on the memory fallback there). Persistent push devices, snapshots, locks and dedupe across serverless runs. |
+| `CRON_SECRET` | Bearer token Vercel Cron sends to `/api/push/poll` and `/api/push/digests`. Required in production (503 when unset); elsewhere falls back to `REFRESH_SECRET`. |
 | `PORT` | Local port for `npm run dev` (3001). |
 
 ## Development
