@@ -93,7 +93,7 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 | `INTERNAL_API_KEY` | Optional. Requests carrying a matching `x-portal-internal-key` header (the website's server) skip the per-IP rate limits. Set the same value on the web project. |
 | `ENABLE_PUSH` | Optional. Default `false` (safe kill switch). Set `true` alongside APNs keys to send live pushes. `features.push` in `/api/seasons` and `/api/teams` is true only when this, the APNs keys and Upstash are all set. |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY`, `APNS_BUNDLE_ID` | Required for live APNs pushes (Apple `.p8` auth key, team ID, bundle ID). |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Required for push in production (push routes answer 503 on the memory fallback there). Persistent push devices, snapshots, locks and dedupe across serverless runs. |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL`, `KV_REST_API_TOKEN` from a Vercel Storage–linked Upstash database) | Required for push in production (push routes answer 503 on the memory fallback there). Persistent push devices, snapshots, locks and dedupe across serverless runs. |
 | `CRON_SECRET` | Bearer token Vercel Cron sends to `/api/push/poll` and `/api/push/digests`. Required in production (503 when unset); elsewhere falls back to `REFRESH_SECRET`. |
 | `PORT` | Local port for `npm run dev` (3001). |
 

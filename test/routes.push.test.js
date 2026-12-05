@@ -13,6 +13,8 @@ delete process.env.VERCEL_ENV;
 delete process.env.ENABLE_PUSH;
 delete process.env.UPSTASH_REDIS_REST_URL;
 delete process.env.UPSTASH_REDIS_REST_TOKEN;
+delete process.env.KV_REST_API_URL;
+delete process.env.KV_REST_API_TOKEN;
 process.env.SEARCH_RATE_LIMIT_MAX = '2';
 process.env.INTERNAL_API_KEY = 'test-internal-key';
 

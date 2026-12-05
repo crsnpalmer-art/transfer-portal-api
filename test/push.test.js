@@ -25,7 +25,10 @@ const {
 } = require('../lib/apns');
 const {
     validateRegistrationPayload,
-    normalizeTimeZone
+    normalizeTimeZone,
+    resolveRedisConfig,
+    isDurableStoreConfigured,
+    createPushStore
 } = require('../lib/pushStore');
 const { isPushDeliverable, featureFlags } = require('../lib/features');
 
@@ -563,4 +566,28 @@ test('features.push is true only with ENABLE_PUSH, APNs credentials, and a durab
     assert.equal(isPushDeliverable({ ...apns, ...upstash }), true);
     assert.deepEqual(featureFlags({ ...apns, ...upstash }), { push: true });
     assert.deepEqual(featureFlags({}), { push: false });
+    // Vercel Storage names for a linked Upstash database count too.
+    const kv = { KV_REST_API_URL: 'https://kv.example.upstash.io', KV_REST_API_TOKEN: 'kv-tok' };
+    assert.equal(isPushDeliverable({ ...apns, ...kv }), true);
+    assert.equal(isPushDeliverable({ ...apns, ...kv, KV_REST_API_TOKEN: '' }), false);
+});
+
+test('Redis credentials: UPSTASH_REDIS_REST_* first, KV_REST_API_* fallback, never mixed', () => {
+    const upstash = { UPSTASH_REDIS_REST_URL: 'https://u.upstash.io', UPSTASH_REDIS_REST_TOKEN: 'u-tok' };
+    const kv = { KV_REST_API_URL: 'https://kv.upstash.io', KV_REST_API_TOKEN: 'kv-tok' };
+
+    assert.equal(resolveRedisConfig({}), null);
+    assert.equal(isDurableStoreConfigured({}), false);
+    assert.deepEqual(resolveRedisConfig(kv), { url: 'https://kv.upstash.io', token: 'kv-tok', source: 'KV_REST_API_URL' });
+    assert.deepEqual(resolveRedisConfig({ ...upstash, ...kv }), { url: 'https://u.upstash.io', token: 'u-tok', source: 'UPSTASH_REDIS_REST_URL' });
+    // A half-set pair falls through to the other complete pair, never a URL/token mix.
+    assert.deepEqual(resolveRedisConfig({ UPSTASH_REDIS_REST_URL: 'https://u.upstash.io', ...kv }).url, 'https://kv.upstash.io');
+    assert.equal(resolveRedisConfig({ UPSTASH_REDIS_REST_URL: 'https://u.upstash.io', KV_REST_API_TOKEN: 'kv-tok' }), null);
+    assert.equal(resolveRedisConfig({ KV_REST_API_URL: '  ', KV_REST_API_TOKEN: 'kv-tok' }), null);
+
+    // createPushStore picks the durable backend from KV names alone (no network at construction).
+    const store = createPushStore(kv);
+    assert.equal(store.kind, 'upstash');
+    assert.equal(store.durable, true);
+    assert.equal(createPushStore({}).durable, false);
 });
