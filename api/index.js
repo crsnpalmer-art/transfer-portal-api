@@ -16,10 +16,32 @@ const { loadUsage, usageTTL } = require('../lib/cfbdUsage');
 const offseason = require('../lib/offseason');
 const history = require('../lib/history');
 const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('../lib/transfers');
+const { buildCorsOptions, createRateLimiter, checkCronAuth } = require('../lib/security');
+const { buildSnapshot } = require('../lib/pushDiff');
+const { isPushEnabled, createApnsSender } = require('../lib/apns');
+const { validateRegistrationPayload, createPushStore } = require('../lib/pushStore');
+const { runPoll, runDigests } = require('../lib/pushJobs');
+const { featureFlags } = require('../lib/features');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(cors());
+app.use(cors(buildCorsOptions()));
+app.use(express.json({ limit: '32kb' }));
+
+let pushStore = createPushStore();
+
+const generalLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_MAX) || 120,
+    skip: req => req.path === '/health' || req.path === '/api/health'
+});
+const lookupLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: Number(process.env.SEARCH_RATE_LIMIT_MAX) || 30
+});
+
+app.use('/api', generalLimiter);
+app.use(['/api/players/search', '/api/player', '/api/career', '/api/matchup', '/api/coach'], lookupLimiter);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // CONFIGURATION
@@ -651,7 +673,8 @@ app.get('/api/seasons', async (req, res) => {
             targetPortalCycle: cycles.target,
             minEntriesToSwitch: PORTAL_MIN_ENTRIES,
             portalCycles,
-            images: imageConfig()
+            images: imageConfig(),
+            features: featureFlags()
         });
     } catch (error) {
         sendError(res, '/api/seasons', error, 'Failed to resolve seasons');
@@ -681,6 +704,7 @@ app.get('/api/teams', async (req, res) => {
             count: directory.names.length,
             source: directory.source,
             images,
+            features: featureFlags(),
             teams: teamsList
         });
     } catch (error) {
@@ -1644,6 +1668,126 @@ app.post('/api/refresh', async (req, res) => {
         res.status(isUpstream(error) ? 503 : 500).json({ success: false, error: 'Refresh failed' });
     }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PUSH NOTIFICATIONS (DEVICE REGISTRATION, SNAPSHOT DIFF POLL & DIGESTS)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// In production a memory store would lose registrations between serverless
+// runs and could not lock or dedupe, so push answers 503 instead.
+function pushStoreUnavailable(res) {
+    if (process.env.VERCEL_ENV === 'production' && !pushStore.durable) {
+        res.status(503).json({ error: 'push store not configured' });
+        return true;
+    }
+    return false;
+}
+
+// Vercel Cron calls with GET and `Authorization: Bearer $CRON_SECRET`; manual
+// runs may POST. See checkCronAuth for the rules.
+function cronGuard(req, res) {
+    const auth = checkCronAuth(req);
+    if (!auth.ok) {
+        res.status(auth.status).json({ error: auth.error });
+        return false;
+    }
+    return !pushStoreUnavailable(res);
+}
+
+// Register or update an iOS device's APNs token and alert preferences.
+app.post('/api/push/register', lookupLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (pushStoreUnavailable(res)) return;
+    const parsed = validateRegistrationPayload(req.body);
+    if (parsed.error) {
+        return res.status(400).json({ error: parsed.error });
+    }
+    try {
+        const saved = await pushStore.upsertDevice(parsed.value);
+        res.json({
+            ok: true,
+            deviceId: saved.deviceId,
+            storage: pushStore.kind,
+            pushEnabled: isPushEnabled()
+        });
+    } catch (error) {
+        sendError(res, 'POST /api/push/register', error, 'Failed to save push registration');
+    }
+});
+
+// Unregister an iOS device from push alerts.
+app.delete('/api/push/register/:deviceId', lookupLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const deviceId = safeDecode(req.params.deviceId || '').trim();
+    if (!deviceId) return res.status(400).json({ error: 'Missing deviceId' });
+    try {
+        const removed = await pushStore.removeDevice(deviceId);
+        res.json({ ok: true, removed });
+    } catch (error) {
+        sendError(res, 'DELETE /api/push/register', error, 'Failed to remove push registration');
+    }
+});
+
+// Every 10 minutes (vercel.json crons): diff the transfer feed against the
+// stored snapshot and dispatch instant alerts (or hold them for digest/quiet
+// hours). Real pushes only when ENABLE_PUSH=true and APNs keys are set.
+async function handlePushPoll(req, res) {
+    res.set('Cache-Control', 'no-store');
+    if (!cronGuard(req, res)) return;
+
+    try {
+        const now = new Date();
+        const cycles = await resolveCycles(now);
+        // A guessed cycle could be diffed against the wrong season's snapshot.
+        if (cycles.degraded) {
+            console.warn('⚠️ push poll skipped: season/cycle lookup degraded');
+            return res.json({ ok: true, skipped: 'degraded', pushEnabled: isPushEnabled() });
+        }
+        const cycle = cycles.defaultCycle;
+        const transfers = await getTransfers(cycle);
+        const current = buildSnapshot(transfers);
+
+        const sender = createApnsSender();
+        let result;
+        try {
+            result = await runPoll({ store: pushStore, sender, cycle, current, now });
+        } finally {
+            await sender.close();
+        }
+        if (result.skipped) {
+            console.warn(`⚠️ push poll skipped: ${result.skipped}` +
+                (result.skipped === 'shrunk' ? ` (${result.currentCount} entries vs ${result.previousCount} last poll)` : ''));
+        }
+        res.json({ ...result, pushEnabled: isPushEnabled() });
+    } catch (error) {
+        sendError(res, 'GET /api/push/poll', error, 'Failed to poll push events');
+    }
+}
+app.get('/api/push/poll', handlePushPoll);
+app.post('/api/push/poll', handlePushPoll);
+
+// Hourly (vercel.json crons): due Daily/Weekly digests, plus catch-up
+// summaries for instant-mode devices holding quiet-hours/daily-cap alerts.
+async function handlePushDigests(req, res) {
+    res.set('Cache-Control', 'no-store');
+    if (!cronGuard(req, res)) return;
+
+    try {
+        const sender = createApnsSender();
+        let result;
+        try {
+            result = await runDigests({ store: pushStore, sender, now: new Date() });
+        } finally {
+            await sender.close();
+        }
+        if (result.skipped) console.warn(`⚠️ push digests skipped: ${result.skipped}`);
+        res.json({ ...result, pushEnabled: isPushEnabled() });
+    } catch (error) {
+        sendError(res, 'GET /api/push/digests', error, 'Failed to dispatch digests');
+    }
+}
+app.get('/api/push/digests', handlePushDigests);
+app.post('/api/push/digests', handlePushDigests);
 
 // Always respond with JSON + no-store for unmatched routes and middleware errors.
 app.use((req, res) => {

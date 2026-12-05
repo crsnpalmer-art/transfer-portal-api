@@ -10,5 +10,15 @@
       "source": "/(.*)",
       "destination": "/api/index.js"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/push/poll",
+      "schedule": "*/10 * * * *"
+    },
+    {
+      "path": "/api/push/digests",
+      "schedule": "0 * * * *"
+    }
   ]
 }
