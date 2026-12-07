@@ -1,0 +1,203 @@
+// Quota-protection & push-hardening route tests:
+// - /api/push/poll never touches /roster
+// - getDirectory clamps future portal-cycle years to the current football season
+// - shared L2 cache eliminates repeat CFBD calls across cold serverless instances
+// - portalBios shared L2 avoids repeated 30k-row /roster downloads on cold /api/transfers
+// - CFBD_CONSERVE_QUOTA stretches TTLs and skips unpublished next-season returning calls
+// - DELETE /api/push/register/:deviceId refuses memory fallback in production
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+delete process.env.CFBD_API_KEY;
+delete process.env.CFBD_CONSERVE_QUOTA;
+delete process.env.VERCEL_ENV;
+delete process.env.CRON_SECRET;
+
+const realFetch = global.fetch;
+const localOrigins = [];
+let cfbd = () => null;
+let cfbdUrls = [];
+
+global.fetch = (url, ...rest) => {
+    const text = String(url);
+    if (localOrigins.some(origin => text.startsWith(origin))) return realFetch(url, ...rest);
+    cfbdUrls.push(text);
+    const body = cfbd(text);
+    if (body === null) return Promise.reject(new Error(`CFBD down: ${text}`));
+    return Promise.resolve(new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+    }));
+};
+
+const { clearCached, setSharedCache } = require('../lib/cfbd');
+const { createSharedCache } = require('../lib/sharedCache');
+const { createMemoryStore } = require('../lib/pushStore');
+const seasons = require('../lib/seasons');
+const app = require('../api/index.js');
+
+let server;
+let base;
+
+test.before(async () => {
+    server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
+    localOrigins.push(base);
+});
+
+test.after(() => new Promise(resolve => server.close(resolve)));
+
+test.beforeEach(() => {
+    clearCached('');
+    setSharedCache(null);
+    cfbdUrls = [];
+    cfbd = () => null;
+    delete process.env.CFBD_CONSERVE_QUOTA;
+    delete process.env.VERCEL_ENV;
+    delete process.env.CRON_SECRET;
+});
+
+const quiet = fn => async () => {
+    const saved = [console.error, console.log, console.warn];
+    console.error = console.log = console.warn = () => {};
+    try { return await fn(); } finally {
+        [console.error, console.log, console.warn] = saved;
+    }
+};
+
+const CURRENT_SEASON = seasons.footballSeasonYear();
+const TARGET_CYCLE = seasons.targetPortalCycle();
+const TEAMS = [
+    { id: 333, school: 'Alabama', conference: 'SEC', classification: 'fbs' },
+    { id: 25, school: 'California', conference: 'ACC', classification: 'fbs' }
+];
+const PORTAL_ROWS = Array.from({ length: 30 }, (_, i) => ({
+    firstName: 'Player',
+    lastName: `Num${i}`,
+    position: 'WR',
+    origin: 'Alabama',
+    destination: null,
+    eligibility: 'Immediate',
+    transferDate: `${CURRENT_SEASON}-12-06T20:00:00.000Z`,
+    rating: 0.9,
+    stars: 4
+}));
+const ROSTER_ROWS = [
+    { id: 9001, team: 'Alabama', firstName: 'Player', lastName: 'Num0', position: 'WR', height: 73, weight: 200, jersey: 4 }
+];
+
+const fullCfbd = url => {
+    if (url.includes('/player/portal')) return PORTAL_ROWS;
+    if (url.includes('/teams/fbs')) return TEAMS;
+    if (url.includes('/roster')) return ROSTER_ROWS;
+    if (url.includes('/records')) return [{ team: 'Alabama', total: { games: 12, wins: 10, losses: 2, ties: 0 }, conferenceGames: { games: 8, wins: 6, losses: 2, ties: 0 } }];
+    if (url.includes('/player/returning')) return [{ season: CURRENT_SEASON, team: 'Alabama', percentPPA: 0.55, usage: 0.5 }];
+    return [];
+};
+
+test('/api/push/poll never fetches /roster and clamps directory to current football season', quiet(async () => {
+    process.env.CRON_SECRET = 'cron-secret';
+    cfbd = fullCfbd;
+
+    const res = await fetch(`${base}/api/push/poll`, {
+        headers: { authorization: 'Bearer cron-secret' }
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+
+    assert.equal(cfbdUrls.some(u => u.includes('/roster')), false, `unexpected /roster call: ${cfbdUrls.join(', ')}`);
+    const dirCalls = cfbdUrls.filter(u => u.includes('/teams/fbs'));
+    assert.equal(dirCalls.length, 1);
+    assert.ok(dirCalls[0].includes(`year=${CURRENT_SEASON}`), `expected clamped season ${CURRENT_SEASON}, got ${dirCalls[0]}`);
+}));
+
+test('shared L2 cache serves /api/transfers and /api/season across cold starts with zero CFBD calls', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = fullCfbd;
+
+    const firstTransfers = await fetch(`${base}/api/transfers`);
+    assert.equal(firstTransfers.status, 200);
+    const firstJson = await firstTransfers.json();
+    assert.equal(firstJson.cycle.bios.included, true);
+    assert.equal(firstJson.cycle.bios.matched, 1);
+
+    const firstSeason = await fetch(`${base}/api/season`);
+    assert.equal(firstSeason.status, 200);
+    assert.equal((await firstSeason.json()).teams.Alabama.record.wins, 10);
+
+    await new Promise(r => setImmediate(r));
+
+    // Simulate a brand-new cold serverless instance.
+    clearCached('');
+    cfbdUrls = [];
+
+    const secondTransfers = await fetch(`${base}/api/transfers`);
+    assert.equal(secondTransfers.status, 200);
+    assert.equal((await secondTransfers.json()).cycle.bios.matched, 1);
+
+    const secondSeason = await fetch(`${base}/api/season`);
+    assert.equal(secondSeason.status, 200);
+    assert.equal((await secondSeason.json()).teams.Alabama.record.wins, 10);
+
+    assert.deepEqual(cfbdUrls, [], `cold instance should hit shared L2 with zero CFBD calls, saw: ${cfbdUrls.join(', ')}`);
+}));
+
+test('portalBios shared L2 lets a cold /api/transfers refresh reuse bios without re-downloading /roster', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = fullCfbd;
+
+    const first = await fetch(`${base}/api/transfers`);
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).cycle.bios.matched, 1);
+    await new Promise(r => setImmediate(r));
+
+    // Drop transfers: and portal: from L2 (as if 5 min passed), keeping portalBios: (6h TTL).
+    await mem.command(['DEL', `pt:cache:transfers:${TARGET_CYCLE}`]);
+    await mem.command(['DEL', `pt:cache:portal:${TARGET_CYCLE}`]);
+    clearCached('');
+    cfbdUrls = [];
+
+    const second = await fetch(`${base}/api/transfers`);
+    assert.equal(second.status, 200);
+    const body = await second.json();
+    assert.equal(body.cycle.bios.included, true);
+    assert.equal(body.cycle.bios.matched, 1);
+    assert.equal(cfbdUrls.some(u => u.includes('/roster')), false, 'should reuse portalBios from L2 without /roster');
+}));
+
+test('CFBD_CONSERVE_QUOTA stretches /api/transfers edge cache and skips next-season returning production', quiet(async () => {
+    process.env.CFBD_CONSERVE_QUOTA = 'true';
+    cfbd = fullCfbd;
+
+    const health = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(health.quotaConservation, true);
+
+    const transfers = await fetch(`${base}/api/transfers`);
+    assert.equal(transfers.status, 200);
+    assert.ok(transfers.headers.get('cache-control').includes('s-maxage=900'));
+
+    cfbdUrls = [];
+    const seasonRes = await fetch(`${base}/api/season`);
+    assert.equal(seasonRes.status, 200);
+    assert.equal(
+        cfbdUrls.some(u => u.includes(`/player/returning?year=${CURRENT_SEASON + 1}`)),
+        false,
+        'should skip unpublished next-season returning production in conservation mode'
+    );
+}));
+
+test('DELETE /api/push/register/:deviceId refuses memory fallback with 503 in production', quiet(async () => {
+    process.env.VERCEL_ENV = 'production';
+    const res = await fetch(`${base}/api/push/register/device-prod-1`, {
+        method: 'DELETE',
+        headers: { 'x-real-ip': '203.0.113.77' }
+    });
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: 'push store not configured' });
+}));
