@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 
-const { fetchFromCFBD, cached, hasCached, cacheLoadedAt, cacheVersion, expireCached, withBudget, isConfigured } = require('../lib/cfbd');
+const { fetchFromCFBD, cached, hasCached, cacheLoadedAt, cacheVersion, expireCached, withBudget, keepAlive, isConfigured, getSharedCache } = require('../lib/cfbd');
 const crypto = require('crypto');
 const { safeDecode, queryString } = require('../lib/params');
 const { LEGAL_URLS } = require('../lib/legal');
@@ -41,6 +41,10 @@ const lookupLimiter = createRateLimiter({
 });
 
 app.use('/api', generalLimiter);
+app.use('/api', (_req, _res, next) => {
+    // Non-blocking passive sync from shared L2 cache (0 CFBD calls).
+    syncObservedQuotaFromShared().finally(() => next());
+});
 app.use(['/api/players/search', '/api/player', '/api/career', '/api/matchup', '/api/coach'], lookupLimiter);
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -64,14 +68,26 @@ const COLD_TTL = 24 * HOUR;           // coaches, recruiting, returning producti
 const FROZEN_TTL = 7 * 24 * HOUR;     // recruiting classes already signed
 const EMPTY_TTL = 12 * HOUR;          // unpublished future datasets wait 12h instead of hammering hourly
 
-// Quota conservation mode: stretches non-frozen TTLs and skips optional
-// unpublished enrichments when monthly CFBD usage is high (or manually forced).
+// Quota conservation & critical circuit-breaker:
+// - At >=85% monthly CFBD usage (`isConservingQuota`), stretches TTLs and skips
+//   optional unpublished enrichments.
+// - At >=90% monthly CFBD usage (`isQuotaCritical`), protects the final 10% for
+//   live Transfer Portal & push updates by serving long-tail historical lookups
+//   (player careers, coach careers, matchups, past seasons) from cache only.
 const QUOTA_CONSERVE_DEFAULT_PERCENT = 85;
+const QUOTA_CRITICAL_DEFAULT_PERCENT = 90;
+const QUOTA_SYNC_INTERVAL_MS = 5 * MINUTE;
 let observedQuotaPercent = null;
+let lastQuotaSyncAt = 0;
 
 function quotaConserveThreshold() {
     const raw = Number(process.env.QUOTA_CONSERVE_PERCENT);
     return Number.isFinite(raw) && raw > 0 && raw <= 100 ? raw : QUOTA_CONSERVE_DEFAULT_PERCENT;
+}
+
+function quotaCriticalThreshold() {
+    const raw = Number(process.env.QUOTA_CRITICAL_PERCENT);
+    return Number.isFinite(raw) && raw > 0 && raw <= 100 ? raw : QUOTA_CRITICAL_DEFAULT_PERCENT;
 }
 
 function isConservingQuota() {
@@ -81,11 +97,31 @@ function isConservingQuota() {
     return observedQuotaPercent !== null && observedQuotaPercent >= quotaConserveThreshold();
 }
 
+function isQuotaCritical() {
+    const manual = String(process.env.CFBD_CRITICAL_QUOTA || '').trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(manual)) return true;
+    if (['false', '0', 'no', 'off'].includes(manual)) return false;
+    return observedQuotaPercent !== null && observedQuotaPercent >= quotaCriticalThreshold();
+}
+
 function recordObservedQuota(usage) {
     const pct = usage && usage.quota && Number.isFinite(usage.quota.percentUsed)
         ? usage.quota.percentUsed
         : null;
     if (pct !== null) observedQuotaPercent = pct;
+}
+
+// Passively syncs observed monthly CFBD quota from the shared Upstash L2 cache
+// (0 CFBD calls) so cold serverless instances honor conservation/critical modes
+// even if nobody hits /api/health on that instance.
+async function syncObservedQuotaFromShared() {
+    const now = Date.now();
+    if (now - lastQuotaSyncAt < QUOTA_SYNC_INTERVAL_MS) return;
+    lastQuotaSyncAt = now;
+    const shared = getSharedCache();
+    if (!shared || !shared.enabled) return;
+    const remote = await shared.get('cfbd:usage').catch(() => null);
+    if (remote && remote.value) recordObservedQuota(remote.value);
 }
 
 const effectivePortalTTL = () => (isConservingQuota() ? PORTAL_CONSERVE_TTL : PORTAL_TTL);
@@ -102,6 +138,7 @@ const LIVE_EDGE = [900, 3600];                       // a playoff bracket being 
 // go in the `user` pool so they can never evict shared core datasets.
 const SHARED_CORE = { shared: true };
 const USER_POOL = { pool: 'user', shared: true };
+const userPoolOptions = (cacheOnly = isQuotaCritical()) => (cacheOnly ? { ...USER_POOL, cacheOnly: true } : USER_POOL);
 
 // CFBD's transfer portal data starts with the 2021 cycle.
 const FIRST_PORTAL_CYCLE = 2021;
@@ -147,6 +184,13 @@ const UPSTREAM_RETRY_AFTER_SECONDS = 30;
 const isUpstream = error => !!(error && error.upstream);
 function sendError(res, where, error, message) {
     res.set('Cache-Control', 'no-store');
+    if (error && error.code === 'QUOTA_CIRCUIT_OPEN') {
+        res.set('Retry-After', '300');
+        return res.status(503).json({
+            error: 'Temporarily paused to preserve live Transfer Portal updates.',
+            quotaLimited: true
+        });
+    }
     if (isUpstream(error)) {
         console.error(`Upstream (CFBD) failure in ${where}:`, error);
         res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
@@ -500,6 +544,7 @@ function getSeasonModel(year) {
         return model;
     }, {
         shared: true,
+        cacheOnly: year < seasons.footballSeasonYear() && isQuotaCritical(),
         serialize: seasonData.serializeSeasonModel,
         deserialize: async wire => seasonData.deserializeSeasonModel(wire, await getDirectory(year)),
         sharedTtl: model => (model.incomplete ? 0 : keep(model))
@@ -539,7 +584,7 @@ function getTeamPlayerStats(directory, team, year) {
         const school = cfbdSchool(directory, team);
         const rows = await fetchFromCFBD(`/stats/player/season?team=${encodeURIComponent(school)}&year=${year}`);
         return groupPlayerStats(rows, team, year);
-    }, USER_POOL);
+    }, userPoolOptions());
 }
 
 // ── Offseason loaders (Phase 2) ──────────────────────────────────────────────
@@ -575,7 +620,7 @@ function currentClassYear(now = new Date()) {
 // Every head coach a team has had, with their seasons at that school.
 function getTeamCoaches(directory, team) {
     const school = cfbdSchool(directory, team);
-    return cached(`coaches:${team}`, coldTTL, () => fetchFromCFBD(`/coaches?team=${encodeURIComponent(school)}`), USER_POOL);
+    return cached(`coaches:${team}`, coldTTL, () => fetchFromCFBD(`/coaches?team=${encodeURIComponent(school)}`), userPoolOptions());
 }
 
 // FBS head coaches this season and last, to find a coach by id.
@@ -646,7 +691,7 @@ function searchPlayers(name) {
     const key = players.normalizeName(name);
     return cached(`playerSearch:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}`, { timeoutMs: 15000 }),
-    USER_POOL);
+    userPoolOptions());
 }
 
 // Player search limited to one season's rosters (the current players).
@@ -654,7 +699,7 @@ function searchPlayersInSeason(term, year) {
     const key = players.normalizeName(term);
     return cached(`playerSearch:${year}:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}&year=${year}`, { timeoutMs: 15000 }),
-    USER_POOL);
+    userPoolOptions());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -736,6 +781,7 @@ app.get('/api/health', async (req, res) => {
         targetPortalCycle: target,
         cfbdConfigured: isConfigured(),
         quotaConservation: isConservingQuota(),
+        quotaCritical: isQuotaCritical(),
         cfbd
     });
 });
@@ -1044,7 +1090,7 @@ app.get('/api/team/:team', async (req, res) => {
         const [advancedRows, portal] = await Promise.all([
             cached(`advancedTeam:${teamName}:${year}`, 6 * HOUR, () =>
                 fetchFromCFBD(`/stats/season/advanced?year=${year}&team=${encodeURIComponent(school)}`),
-            USER_POOL).catch(error => {
+            userPoolOptions()).catch(error => {
                 degraded = true;
                 console.warn(`⚠️ No advanced stats for ${teamName}: ${error.message}`);
                 return null;
@@ -1174,7 +1220,7 @@ app.get('/api/coach/:id', async (req, res) => {
         // seasons that matched its query.
         const full = await optional(cached(`coach:${id}`, coldTTL, () => fetchFromCFBD(
             `/coaches?firstName=${encodeURIComponent(row.firstName || '')}&lastName=${encodeURIComponent(row.lastName || '')}`
-        ), USER_POOL), 8000, `coach ${id}`);
+        ), userPoolOptions()), 8000, `coach ${id}`);
         const match = (full.value || []).find(sameId);
 
         edgeCacheFor(res, !match, ...COLD_EDGE);
@@ -1236,7 +1282,7 @@ app.get('/api/matchup', async (req, res) => {
         const school1 = encodeURIComponent(cfbdSchool(directory, a));
         const school2 = encodeURIComponent(cfbdSchool(directory, b));
         const row = await cached(`matchup:${a}|${b}`, COLD_TTL, () =>
-            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), USER_POOL);
+            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), userPoolOptions());
 
         // A new game is added at most weekly, so a day's cache is enough.
         edgeCache(res, COLD_EDGE[0], 7 * 24 * 3600);
@@ -1291,7 +1337,7 @@ app.get('/api/team/:team/conferences', async (req, res) => {
         }
         const school = cfbdSchool(directory, team);
         const rows = await cached(`conferences:${team}`, coldTTL, () =>
-            fetchFromCFBD(`/conferences/affiliations?team=${encodeURIComponent(school)}`), USER_POOL);
+            fetchFromCFBD(`/conferences/affiliations?team=${encodeURIComponent(school)}`), userPoolOptions());
 
         edgeCache(res, ...FROZEN_EDGE);
         res.json({ team, conferences: history.conferenceHistory(rows) });
@@ -1310,7 +1356,7 @@ app.get('/api/draft/:team', async (req, res) => {
         }
         const school = cfbdSchool(directory, team);
         const rows = await cached(`draftSchool:${team}`, coldTTL, () =>
-            fetchFromCFBD(`/draft/picks?school=${encodeURIComponent(school)}`), USER_POOL);
+            fetchFromCFBD(`/draft/picks?school=${encodeURIComponent(school)}`), userPoolOptions());
         const picks = (Array.isArray(rows) ? rows : []).map(row => history.slimPick(row, directory.canonical));
 
         // Draft history changes once a year (late April).
@@ -1636,7 +1682,7 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
                 }
                 return { players: mergeAdvancedStats(ppaData, usageData, teamName, year), incomplete: failures > 0 };
             },
-            USER_POOL
+            userPoolOptions()
         );
         const teamPlayers = advanced.players;
 
@@ -1698,7 +1744,7 @@ app.get('/api/roster/:team', async (req, res) => {
                 return a.name.localeCompare(b.name);
             });
             return mapped;
-        }, USER_POOL);
+        }, userPoolOptions(year < seasons.footballSeasonYear() && isQuotaCritical()));
 
         edgeCache(res, 1800, 6 * 3600);
         res.json({
@@ -1865,6 +1911,15 @@ async function handlePushPoll(req, res) {
         if (result.skipped) {
             console.warn(`⚠️ push poll skipped: ${result.skipped}` +
                 (result.skipped === 'shrunk' ? ` (${result.currentCount} entries vs ${result.previousCount} last poll)` : ''));
+        }
+        // Keep shared monthly CFBD quota fresh at most once every 30 min (2 calls/hr)
+        // so every serverless instance knows when to activate conservation/critical modes.
+        if (isConfigured()) {
+            keepAlive(
+                cached('cfbd:usage', 30 * MINUTE, () => loadUsage(fetchFromCFBD), SHARED_CORE)
+                    .then(usage => recordObservedQuota(usage))
+                    .catch(() => {})
+            );
         }
         res.json({ ...result, pushEnabled: isPushEnabled() });
     } catch (error) {

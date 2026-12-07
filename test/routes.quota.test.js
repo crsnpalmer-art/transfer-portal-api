@@ -56,6 +56,7 @@ test.beforeEach(() => {
     cfbdUrls = [];
     cfbd = () => null;
     delete process.env.CFBD_CONSERVE_QUOTA;
+    delete process.env.CFBD_CRITICAL_QUOTA;
     delete process.env.VERCEL_ENV;
     delete process.env.CRON_SECRET;
 });
@@ -200,4 +201,60 @@ test('DELETE /api/push/register/:deviceId refuses memory fallback with 503 in pr
     });
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), { error: 'push store not configured' });
+}));
+
+test('CFBD_CRITICAL_QUOTA serves cached long-tail routes and blocks uncached historical CFBD misses while keeping live portal active', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = url => {
+        if (url.includes('/teams/matchup')) {
+            return { team1: 'Alabama', team2: 'California', team1Wins: 1, team2Wins: 0, ties: 0, games: [] };
+        }
+        if (url.includes('/draft/picks')) return [];
+        return fullCfbd(url);
+    };
+
+    // Warm one matchup into shared L2 before critical quota triggers.
+    const warmed = await fetch(`${base}/api/matchup?team1=Alabama&team2=California`);
+    assert.equal(warmed.status, 200);
+    await new Promise(r => setImmediate(r));
+
+    // Switch to critical quota (>90%) on a fresh cold instance.
+    clearCached('');
+    process.env.CFBD_CRITICAL_QUOTA = 'true';
+    cfbdUrls = [];
+
+    const health = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(health.quotaCritical, true);
+
+    // Warmed matchup still serves from L2 with 0 matchup CFBD calls.
+    cfbdUrls = [];
+    // Warm directory once so we isolate the long-tail call checks.
+    await fetch(`${base}/api/teams`);
+    cfbdUrls = [];
+
+    const cachedMatchup = await fetch(`${base}/api/matchup?team1=Alabama&team2=California`);
+    assert.equal(cachedMatchup.status, 200);
+    assert.equal(cfbdUrls.some(u => u.includes('/teams/matchup')), false);
+
+    // Uncached player lookup, draft history, and past season return 503 quotaLimited with 0 CFBD calls.
+    const playerRes = await fetch(`${base}/api/player?name=John%20Doe`);
+    assert.equal(playerRes.status, 503);
+    assert.equal((await playerRes.json()).quotaLimited, true);
+
+    const draftRes = await fetch(`${base}/api/draft/Alabama`);
+    assert.equal(draftRes.status, 503);
+    assert.equal((await draftRes.json()).quotaLimited, true);
+
+    const pastSeasonRes = await fetch(`${base}/api/season?year=2020`);
+    assert.equal(pastSeasonRes.status, 503);
+    assert.equal((await pastSeasonRes.json()).quotaLimited, true);
+
+    assert.equal(cfbdUrls.some(u => u.includes('/player/search') || u.includes('/draft/picks') || u.includes('year=2020')), false);
+
+    // Live transfer portal and current season still work normally.
+    const liveTransfers = await fetch(`${base}/api/transfers`);
+    assert.equal(liveTransfers.status, 200);
+    const liveSeason = await fetch(`${base}/api/season`);
+    assert.equal(liveSeason.status, 200);
 }));
