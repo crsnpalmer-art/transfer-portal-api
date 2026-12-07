@@ -1,12 +1,12 @@
 const express = require('express');
 const cors = require('cors');
 
-const { fetchFromCFBD, cached, cacheLoadedAt, cacheVersion, expireCached, withBudget, isConfigured } = require('../lib/cfbd');
+const { fetchFromCFBD, cached, hasCached, cacheLoadedAt, cacheVersion, expireCached, withBudget, keepAlive, isConfigured, getSharedCache } = require('../lib/cfbd');
 const crypto = require('crypto');
 const { safeDecode, queryString } = require('../lib/params');
 const { LEGAL_URLS } = require('../lib/legal');
 const { imageConfig } = require('../lib/images');
-const { buildTeamDirectory } = require('../lib/teams');
+const { buildTeamDirectory, hydrateTeamDirectory, serializeTeamDirectory } = require('../lib/teams');
 const seasons = require('../lib/seasons');
 const players = require('../lib/players');
 const seasonData = require('../lib/season');
@@ -41,6 +41,10 @@ const lookupLimiter = createRateLimiter({
 });
 
 app.use('/api', generalLimiter);
+app.use('/api', (_req, _res, next) => {
+    // Non-blocking passive sync from shared L2 cache (0 CFBD calls).
+    syncObservedQuotaFromShared().finally(() => next());
+});
 app.use(['/api/players/search', '/api/player', '/api/career', '/api/matchup', '/api/coach'], lookupLimiter);
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -51,14 +55,79 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 
 const PORTAL_TTL = 5 * MINUTE;        // transfer feed
+const PORTAL_CONSERVE_TTL = 15 * MINUTE;
 const SEASON_TTL = 30 * MINUTE;       // records, polls, ratings, team stats
+const SEASON_CONSERVE_TTL = 4 * HOUR;
 const STATS_TTL = 30 * MINUTE;        // per-team player stats and rosters
+const STATS_CONSERVE_TTL = 4 * HOUR;
 const DIRECTORY_TTL = 24 * HOUR;      // team list and conferences
 const ROSTER_INDEX_TTL = 24 * HOUR;   // league-wide roster used for player bios
+const PORTAL_BIOS_TTL = 6 * HOUR;     // compact matched-bio map shared across instances
 const PLAYER_TTL = 24 * HOUR;         // player search results
 const COLD_TTL = 24 * HOUR;           // coaches, recruiting, returning production
 const FROZEN_TTL = 7 * 24 * HOUR;     // recruiting classes already signed
-const EMPTY_TTL = HOUR;               // an empty CFBD answer is asked again sooner
+const EMPTY_TTL = 12 * HOUR;          // unpublished future datasets wait 12h instead of hammering hourly
+
+// Quota conservation & critical circuit-breaker:
+// - At >=85% monthly CFBD usage (`isConservingQuota`), stretches TTLs and skips
+//   optional unpublished enrichments.
+// - At >=90% monthly CFBD usage (`isQuotaCritical`), protects the final 10% for
+//   live Transfer Portal & push updates by serving long-tail historical lookups
+//   (player careers, coach careers, matchups, past seasons) from cache only.
+const QUOTA_CONSERVE_DEFAULT_PERCENT = 85;
+const QUOTA_CRITICAL_DEFAULT_PERCENT = 90;
+const QUOTA_SYNC_INTERVAL_MS = 5 * MINUTE;
+let observedQuotaPercent = null;
+let lastQuotaSyncAt = 0;
+
+function quotaConserveThreshold() {
+    const raw = Number(process.env.QUOTA_CONSERVE_PERCENT);
+    return Number.isFinite(raw) && raw > 0 && raw <= 100 ? raw : QUOTA_CONSERVE_DEFAULT_PERCENT;
+}
+
+function quotaCriticalThreshold() {
+    const raw = Number(process.env.QUOTA_CRITICAL_PERCENT);
+    return Number.isFinite(raw) && raw > 0 && raw <= 100 ? raw : QUOTA_CRITICAL_DEFAULT_PERCENT;
+}
+
+function isConservingQuota() {
+    const manual = String(process.env.CFBD_CONSERVE_QUOTA || '').trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(manual)) return true;
+    if (['false', '0', 'no', 'off'].includes(manual)) return false;
+    return observedQuotaPercent !== null && observedQuotaPercent >= quotaConserveThreshold();
+}
+
+function isQuotaCritical() {
+    const manual = String(process.env.CFBD_CRITICAL_QUOTA || '').trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(manual)) return true;
+    if (['false', '0', 'no', 'off'].includes(manual)) return false;
+    return observedQuotaPercent !== null && observedQuotaPercent >= quotaCriticalThreshold();
+}
+
+function recordObservedQuota(usage) {
+    const pct = usage && usage.quota && Number.isFinite(usage.quota.percentUsed)
+        ? usage.quota.percentUsed
+        : null;
+    if (pct !== null) observedQuotaPercent = pct;
+}
+
+// Passively syncs observed monthly CFBD quota from the shared Upstash L2 cache
+// (0 CFBD calls) so cold serverless instances honor conservation/critical modes
+// even if nobody hits /api/health on that instance.
+async function syncObservedQuotaFromShared() {
+    const now = Date.now();
+    if (now - lastQuotaSyncAt < QUOTA_SYNC_INTERVAL_MS) return;
+    lastQuotaSyncAt = now;
+    const shared = getSharedCache();
+    if (!shared || !shared.enabled) return;
+    const remote = await shared.get('cfbd:usage').catch(() => null);
+    if (remote && remote.value) recordObservedQuota(remote.value);
+}
+
+const effectivePortalTTL = () => (isConservingQuota() ? PORTAL_CONSERVE_TTL : PORTAL_TTL);
+const effectiveSeasonTTL = () => (isConservingQuota() ? SEASON_CONSERVE_TTL : SEASON_TTL);
+const effectiveStatsTTL = () => (isConservingQuota() ? STATS_CONSERVE_TTL : STATS_TTL);
+const portalEdgeSeconds = () => (isConservingQuota() ? 900 : 300);
 
 // CDN cache lengths ([s-maxage, stale-while-revalidate] in seconds).
 const SEASON_EDGE = [3600, 24 * 3600];               // the season in progress
@@ -67,7 +136,9 @@ const LIVE_EDGE = [900, 3600];                       // a playoff bracket being 
 
 // Cache entries keyed by user input or high-cardinality per-team/year lookups
 // go in the `user` pool so they can never evict shared core datasets.
-const USER_POOL = { pool: 'user' };
+const SHARED_CORE = { shared: true };
+const USER_POOL = { pool: 'user', shared: true };
+const userPoolOptions = (cacheOnly = isQuotaCritical()) => (cacheOnly ? { ...USER_POOL, cacheOnly: true } : USER_POOL);
 
 // CFBD's transfer portal data starts with the 2021 cycle.
 const FIRST_PORTAL_CYCLE = 2021;
@@ -113,6 +184,13 @@ const UPSTREAM_RETRY_AFTER_SECONDS = 30;
 const isUpstream = error => !!(error && error.upstream);
 function sendError(res, where, error, message) {
     res.set('Cache-Control', 'no-store');
+    if (error && error.code === 'QUOTA_CIRCUIT_OPEN') {
+        res.set('Retry-After', '300');
+        return res.status(503).json({
+            error: 'Temporarily paused to preserve live Transfer Portal updates.',
+            quotaLimited: true
+        });
+    }
     if (isUpstream(error)) {
         console.error(`Upstream (CFBD) failure in ${where}:`, error);
         res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
@@ -128,21 +206,28 @@ function sendError(res, where, error, message) {
 
 // Team list for a season, straight from CFBD so conferences and new FBS
 // members are always current. Falls back to the built-in list if CFBD fails.
+// Clamps future portal-cycle years (e.g. 2027 in Dec 2026) to the current
+// football season so we never waste an empty `/teams/fbs?year=2027` call.
 async function getDirectory(year) {
+    const directoryYear = Math.min(year, seasons.footballSeasonYear());
     try {
-        return await cached(`directory:${year}`, DIRECTORY_TTL, async () => {
-            let rows = await fetchFromCFBD(`/teams/fbs?year=${year}`);
+        return await cached(`directory:${directoryYear}`, DIRECTORY_TTL, async () => {
+            let rows = await fetchFromCFBD(`/teams/fbs?year=${directoryYear}`);
             if (!Array.isArray(rows) || rows.length === 0) {
                 // A season CFBD has not published yet: use the one before it.
-                rows = await fetchFromCFBD(`/teams/fbs?year=${year - 1}`);
+                rows = await fetchFromCFBD(`/teams/fbs?year=${directoryYear - 1}`);
             }
             if (!Array.isArray(rows) || rows.length === 0) {
-                throw new Error(`CFBD returned no FBS teams for ${year}`);
+                throw new Error(`CFBD returned no FBS teams for ${directoryYear}`);
             }
             return buildTeamDirectory(rows);
+        }, {
+            shared: true,
+            serialize: serializeTeamDirectory,
+            deserialize: hydrateTeamDirectory
         });
     } catch (error) {
-        console.warn(`⚠️ Using built-in team list for ${year}: ${error.message}`);
+        console.warn(`⚠️ Using built-in team list for ${directoryYear}: ${error.message}`);
         return buildTeamDirectory([]);
     }
 }
@@ -154,7 +239,8 @@ function cfbdSchool(directory, team) {
 }
 
 function loadPortalRows(year) {
-    return cached(`portal:${year}`, PORTAL_TTL, () => fetchFromCFBD(`/player/portal?year=${year}`));
+    const ttl = year < seasons.targetPortalCycle() ? COLD_TTL : effectivePortalTTL();
+    return cached(`portal:${year}`, ttl, () => fetchFromCFBD(`/player/portal?year=${year}`), SHARED_CORE);
 }
 
 // Which portal cycle to serve by default, and what state each cycle is in.
@@ -227,93 +313,146 @@ function classifyTransfer(transfer, directory, year) {
 
 // A completed cycle no longer changes, so it is kept for a day.
 function transfersTTL(year) {
-    return year < seasons.targetPortalCycle() ? COLD_TTL : PORTAL_TTL;
+    return year < seasons.targetPortalCycle() ? COLD_TTL : effectivePortalTTL();
 }
 
-// Transfer feed for one cycle, organised by team.
+function bioCacheKey(fromTeam, transfer) {
+    return `${fromTeam || ''}|${transfer.firstName || ''}|${transfer.lastName || ''}|${transfer.position || ''}`;
+}
+
+// Compact bio map for one cycle's portal entries, shared across serverless
+// instances for 6h (24h under quota conservation or completed cycles) so cold
+// instances don't re-download the 30,000-row CFBD /roster on every refresh.
+async function resolvePortalBios(year, safeRows, directory) {
+    const rosterSeason = year - 1;
+    const mapFromRoster = rosterIndex => {
+        const bios = {};
+        for (const transfer of safeRows) {
+            const fromTeam = directory.canonical(transfer.origin);
+            const rosterRow = players.matchRosterPlayer(rosterIndex, fromTeam, transfer);
+            if (rosterRow) {
+                bios[bioCacheKey(fromTeam, transfer)] = players.bioFromRoster(rosterRow, rosterSeason);
+            }
+        }
+        return bios;
+    };
+
+    if (hasCached(`rosterIndex:${rosterSeason}`)) {
+        const rosterIndex = await getRosterIndex(rosterSeason).catch(() => null);
+        if (rosterIndex) return { included: true, bios: mapFromRoster(rosterIndex) };
+    }
+
+    const ttl = (year < seasons.targetPortalCycle() || isConservingQuota()) ? COLD_TTL : PORTAL_BIOS_TTL;
+    try {
+        const result = await cached(`portalBios:${year}`, r => (r && r.included ? ttl : 30 * 1000), async () => {
+            const rosterIndex = await withBudget(
+                getRosterIndex(rosterSeason).catch(error => {
+                    console.warn(`⚠️ No roster index for ${rosterSeason}: ${error.message}`);
+                    return null;
+                }),
+                ENRICH_BUDGET_MS,
+                null
+            );
+            if (!rosterIndex) return { included: false, bios: {} };
+            return { included: true, bios: mapFromRoster(rosterIndex) };
+        }, {
+            shared: true,
+            sharedTtl: r => (r && r.included ? ttl : 0)
+        });
+        return result || { included: false, bios: {} };
+    } catch (error) {
+        console.warn(`⚠️ Could not load portal bios for ${year}: ${error.message}`);
+        return { included: false, bios: {} };
+    }
+}
+
+function assembleTransfers(year, safeRows, directory, { included = false, bios = {} } = {}) {
+    const teams = {};
+    const teamEntry = name => {
+        if (!teams[name]) teams[name] = { playersOut: [], playersIn: [] };
+        return teams[name];
+    };
+
+    const nonFbsEntries = [];
+    let matched = 0;
+    let latestEntryDate = null;
+
+    for (const transfer of safeRows) {
+        const { fromTeam, toTeam, playerName, status } = classifyTransfer(transfer, directory, year);
+        const bio = included ? (bios[bioCacheKey(fromTeam, transfer)] || null) : null;
+        if (bio) matched += 1;
+
+        if (transfer.transferDate && (!latestEntryDate || transfer.transferDate > latestEntryDate)) {
+            latestEntryDate = transfer.transferDate;
+        }
+
+        const playerData = {
+            name: playerName,
+            firstName: transfer.firstName,
+            lastName: transfer.lastName,
+            position: transfer.position || 'Unknown',
+            rating: convertRatingToScale(transfer.rating),
+            stars: transfer.stars,
+            year: null, // CFBD has no reliable class year (see lib/players.js)
+            transferDate: transfer.transferDate,
+            status: status,
+            origin: fromTeam,
+            careerHistory: [], // Fetched lazily when viewing player
+            playerId: bio ? bio.playerId : null,
+            bio: bio
+        };
+
+        const fromFbs = !!fromTeam && directory.isFbs(fromTeam);
+        const toFbs = !!toTeam && directory.isFbs(toTeam);
+        if (fromFbs) {
+            teamEntry(fromTeam).playersOut.push({ ...playerData, from: null, destination: toTeam });
+        }
+        if (toFbs) {
+            teamEntry(toTeam).playersIn.push({ ...playerData, from: fromTeam, destination: null });
+        }
+        // Neither school is FBS (FCS, D2, D3, JUCO): kept out of `teams` so every
+        // team list and count stays FBS-only. A row with no origin has no stable
+        // player identity (`<origin>-<name>`), so it is left out.
+        if (!fromFbs && !toFbs && fromTeam) {
+            nonFbsEntries.push({ ...playerData, from: null, destination: toTeam });
+        }
+    }
+
+    return {
+        year,
+        teams,
+        nonFbsEntries,
+        entries: safeRows.length,
+        latestEntryDate,
+        enriched: included,
+        matched,
+        loadedAt: Date.now()
+    };
+}
+
+// Transfer feed for one cycle, organised by team (with roster bios).
 function getTransfers(year) {
     const fullTTL = transfersTTL(year);
     return cached(`transfers:${year}`, result => (result.enriched ? fullTTL : 30 * 1000), async () => {
         const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
-
-        // Bios come from the roster of the season the player just finished.
-        const rosterSeason = year - 1;
-        const rosterIndex = await withBudget(
-            getRosterIndex(rosterSeason).catch(error => {
-                console.warn(`⚠️ No roster index for ${rosterSeason}: ${error.message}`);
-                return null;
-            }),
-            ENRICH_BUDGET_MS,
-            null
-        );
-
-        const teams = {};
-        const teamEntry = name => {
-            if (!teams[name]) teams[name] = { playersOut: [], playersIn: [] };
-            return teams[name];
-        };
-
-        const nonFbsEntries = [];
-        let matched = 0;
-        let latestEntryDate = null;
-
         const safeRows = Array.isArray(rows) ? rows : [];
-        for (const transfer of safeRows) {
-            const { fromTeam, toTeam, playerName, status } = classifyTransfer(transfer, directory, year);
-
-            const rosterRow = rosterIndex ? players.matchRosterPlayer(rosterIndex, fromTeam, transfer) : null;
-            const bio = rosterRow ? players.bioFromRoster(rosterRow, rosterSeason) : null;
-            if (bio) matched += 1;
-
-            if (transfer.transferDate && (!latestEntryDate || transfer.transferDate > latestEntryDate)) {
-                latestEntryDate = transfer.transferDate;
-            }
-
-            const playerData = {
-                name: playerName,
-                firstName: transfer.firstName,
-                lastName: transfer.lastName,
-                position: transfer.position || 'Unknown',
-                rating: convertRatingToScale(transfer.rating),
-                stars: transfer.stars,
-                year: null, // CFBD has no reliable class year (see lib/players.js)
-                transferDate: transfer.transferDate,
-                status: status,
-                origin: fromTeam,
-                careerHistory: [], // Fetched lazily when viewing player
-                playerId: bio ? bio.playerId : null,
-                bio: bio
-            };
-
-            const fromFbs = !!fromTeam && directory.isFbs(fromTeam);
-            const toFbs = !!toTeam && directory.isFbs(toTeam);
-            if (fromFbs) {
-                teamEntry(fromTeam).playersOut.push({ ...playerData, from: null, destination: toTeam });
-            }
-            if (toFbs) {
-                teamEntry(toTeam).playersIn.push({ ...playerData, from: fromTeam, destination: null });
-            }
-            // Neither school is FBS (FCS, D2, D3, JUCO): kept out of `teams` so every
-            // team list and count stays FBS-only. A row with no origin has no stable
-            // player identity (`<origin>-<name>`), so it is left out.
-            if (!fromFbs && !toFbs && fromTeam) {
-                nonFbsEntries.push({ ...playerData, from: null, destination: toTeam });
-            }
-        }
-
-        console.log(`✅ Processed ${safeRows.length} transfers for ${Object.keys(teams).length} teams (${matched} with bios)`);
-
-        return {
-            year,
-            teams,
-            nonFbsEntries,
-            entries: safeRows.length,
-            latestEntryDate,
-            enriched: !!rosterIndex,
-            matched,
-            loadedAt: Date.now()
-        };
+        const bioResult = await resolvePortalBios(year, safeRows, directory);
+        const built = assembleTransfers(year, safeRows, directory, bioResult);
+        console.log(`✅ Processed ${safeRows.length} transfers for ${Object.keys(built.teams).length} teams (${built.matched} with bios)`);
+        return built;
+    }, {
+        shared: true,
+        sharedTtl: result => (result.enriched ? fullTTL : 0)
     });
+}
+
+// Lightweight transfer dataset for /api/push/poll: builds the exact same team
+// and non-FBS lists without touching the 30,000-row /roster endpoint (snapshot
+// diffing never reads player bios).
+async function getTransfersForPoll(year) {
+    const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
+    const safeRows = Array.isArray(rows) ? rows : [];
+    return assembleTransfers(year, safeRows, directory, { included: false, bios: {} });
 }
 
 // Per-team portal counts for one cycle, built from the portal feed alone. The
@@ -334,7 +473,7 @@ function getPortalSummary(year) {
             if (toTeam && directory.isFbs(toTeam)) teamEntry(toTeam).playersIn.push(entry);
         }
         return portalSummaryByTeam({ year, teams });
-    });
+    }, SHARED_CORE);
 }
 
 // Portal activity per team, for the season summary.
@@ -363,7 +502,7 @@ function portalSummaryByTeam(transfers) {
 function getSeasonModel(year) {
     const keep = model => {
         if (model.incomplete) return 2 * MINUTE;
-        return year < seasons.footballSeasonYear() ? COLD_TTL : SEASON_TTL;
+        return year < seasons.footballSeasonYear() ? COLD_TTL : effectiveSeasonTTL();
     };
     return cached(`season:${year}`, keep, async () => {
         const directory = await getDirectory(year);
@@ -403,6 +542,12 @@ function getSeasonModel(year) {
         const model = seasonData.buildSeasonModel(year, directory, datasets);
         model.incomplete = failures > 0;
         return model;
+    }, {
+        shared: true,
+        cacheOnly: year < seasons.footballSeasonYear() && isQuotaCritical(),
+        serialize: seasonData.serializeSeasonModel,
+        deserialize: async wire => seasonData.deserializeSeasonModel(wire, await getDirectory(year)),
+        sharedTtl: model => (model.incomplete ? 0 : keep(model))
     });
 }
 
@@ -434,12 +579,12 @@ function seasonEdgeCache(res, year, model, degraded) {
 }
 
 function getTeamPlayerStats(directory, team, year) {
-    const ttl = year < seasons.footballSeasonYear() ? FROZEN_TTL : STATS_TTL;
+    const ttl = year < seasons.footballSeasonYear() ? FROZEN_TTL : effectiveStatsTTL();
     return cached(`playerStats:${team}:${year}`, ttl, async () => {
         const school = cfbdSchool(directory, team);
         const rows = await fetchFromCFBD(`/stats/player/season?team=${encodeURIComponent(school)}&year=${year}`);
         return groupPlayerStats(rows, team, year);
-    }, USER_POOL);
+    }, userPoolOptions());
 }
 
 // ── Offseason loaders (Phase 2) ──────────────────────────────────────────────
@@ -475,13 +620,13 @@ function currentClassYear(now = new Date()) {
 // Every head coach a team has had, with their seasons at that school.
 function getTeamCoaches(directory, team) {
     const school = cfbdSchool(directory, team);
-    return cached(`coaches:${team}`, coldTTL, () => fetchFromCFBD(`/coaches?team=${encodeURIComponent(school)}`), USER_POOL);
+    return cached(`coaches:${team}`, coldTTL, () => fetchFromCFBD(`/coaches?team=${encodeURIComponent(school)}`), userPoolOptions());
 }
 
 // FBS head coaches this season and last, to find a coach by id.
 function getCoachIndex(season) {
     return cached(`coachIndex:${season}`, coldTTL, () =>
-        fetchFromCFBD(`/coaches?minYear=${season - 1}&maxYear=${season}`, { timeoutMs: 15000 }));
+        fetchFromCFBD(`/coaches?minYear=${season - 1}&maxYear=${season}`, { timeoutMs: 15000 }), SHARED_CORE);
 }
 
 // One class of high-school recruits, trimmed to the fields served. A class
@@ -499,7 +644,7 @@ function getRecruits(year) {
             priority: 'low'
         });
         return (Array.isArray(rows) ? rows : []).map(row => offseason.slimRecruit(row, directory.canonical));
-    });
+    }, SHARED_CORE);
 }
 
 // CFBD's team class rankings; empty until a class has signed.
@@ -508,7 +653,7 @@ function getRecruitingRankings(year) {
         const directory = await getDirectory(seasons.footballSeasonYear());
         const rows = await fetchFromCFBD(`/recruiting/teams?year=${year}`);
         return (Array.isArray(rows) ? rows : []).map(row => ({ ...row, team: directory.canonical(row.team) }));
-    });
+    }, SHARED_CORE);
 }
 
 // Recruits plus the team table for a class. Rankings are optional: without
@@ -530,7 +675,7 @@ function getReturning(year, directory = null) {
         if (!directory) directory = await getDirectory(seasons.footballSeasonYear());
         const rows = await fetchFromCFBD(`/player/returning?year=${year}`);
         return offseason.rankReturning(offseason.returningByTeam(rows, directory.canonical));
-    });
+    }, SHARED_CORE);
 }
 
 // Longest player name or search accepted.
@@ -546,7 +691,7 @@ function searchPlayers(name) {
     const key = players.normalizeName(name);
     return cached(`playerSearch:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}`, { timeoutMs: 15000 }),
-    USER_POOL);
+    userPoolOptions());
 }
 
 // Player search limited to one season's rosters (the current players).
@@ -554,7 +699,7 @@ function searchPlayersInSeason(term, year) {
     const key = players.normalizeName(term);
     return cached(`playerSearch:${year}:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}&year=${year}`, { timeoutMs: 15000 }),
-    USER_POOL);
+    userPoolOptions());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -611,13 +756,14 @@ app.get('/api/health', async (req, res) => {
     const target = seasons.targetPortalCycle(now);
     const loadedAt = cacheLoadedAt(`transfers:${target}`) || cacheLoadedAt(`transfers:${target - 1}`);
 
-    // CFBD quota: cached 15 minutes (1 minute when half of it failed). Health
+    // CFBD quota: cached 15 minutes (5 minutes when half of it failed). Health
     // still answers if CFBD is slow or down; `cfbd.error` says so.
     let cfbd = null;
     if (isConfigured()) {
         try {
-            cfbd = await withBudget(cached('cfbd:usage', usageTTL, () => loadUsage(fetchFromCFBD)), 9000);
+            cfbd = await withBudget(cached('cfbd:usage', usageTTL, () => loadUsage(fetchFromCFBD), SHARED_CORE), 9000);
             if (!cfbd) cfbd = { error: 'CFBD usage timed out' };
+            else recordObservedQuota(cfbd);
         } catch (error) {
             console.warn(`⚠️ CFBD usage unavailable: ${error.message}`);
             cfbd = { error: 'CFBD usage unavailable' };
@@ -634,6 +780,8 @@ app.get('/api/health', async (req, res) => {
         footballSeason: seasons.footballSeasonYear(now),
         targetPortalCycle: target,
         cfbdConfigured: isConfigured(),
+        quotaConservation: isConservingQuota(),
+        quotaCritical: isQuotaCritical(),
         cfbd
     });
 });
@@ -722,7 +870,7 @@ app.get('/api/transfers', async (req, res) => {
         // Totals leave out withdrawn players (the lists still carry them).
         const totals = totalsFor(transfers.teams);
 
-        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, portalEdgeSeconds(), 3600);
         res.json({
             teams: transfers.teams,
             // Added in 2.1: portal players outside FBS on both ends. Optional for clients;
@@ -765,7 +913,7 @@ app.get('/api/transfers/:team', async (req, res) => {
         const transfers = await getTransfers(year);
         const teamData = transfers.teams[teamName] || { playersOut: [], playersIn: [] };
 
-        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, portalEdgeSeconds(), 3600);
         res.json({
             team: teamName,
             info: directory.teams[teamName],
@@ -818,7 +966,7 @@ app.get('/api/data-quality', async (req, res) => {
                 teams: out.filter(p => p.name === name).map(p => p.team)
             }));
 
-        edgeCacheFor(res, !transfers.enriched || cycles.degraded, 300, 3600);
+        edgeCacheFor(res, !transfers.enriched || cycles.degraded, portalEdgeSeconds(), 3600);
         res.json({
             generatedAt: new Date().toISOString(),
             dataLastUpdated: new Date(transfers.loadedAt).toISOString(),
@@ -865,7 +1013,9 @@ app.get('/api/season', async (req, res) => {
         // published yet, so its failure does not mark the answer degraded.
         const returningLoads = Promise.all([
             optional(getReturning(year, model.directory), ENRICH_MS, `returning production ${year}`),
-            optional(getReturning(year + 1, model.directory), ENRICH_MS, `returning production ${year + 1}`)
+            isConservingQuota()
+                ? Promise.resolve({ value: null, ok: true })
+                : optional(getReturning(year + 1, model.directory), ENRICH_MS, `returning production ${year + 1}`)
         ]);
 
         // Portal activity (the cycle after this season) is attached when it
@@ -931,14 +1081,16 @@ app.get('/api/team/:team', async (req, res) => {
         const offseasonLoads = Promise.all([
             optional(getTeamCoaches(directory, teamName), ENRICH_MS, `coaches for ${teamName}`),
             optional(getReturning(year, directory), ENRICH_MS, `returning production ${year}`),
-            optional(getReturning(year + 1, directory), ENRICH_MS, `returning production ${year + 1}`),
+            isConservingQuota()
+                ? Promise.resolve({ value: null, ok: true })
+                : optional(getReturning(year + 1, directory), ENRICH_MS, `returning production ${year + 1}`),
             optional(getRecruitingClass(classYear, directory), ENRICH_MS, `recruiting class ${classYear}`)
         ]);
 
         const [advancedRows, portal] = await Promise.all([
             cached(`advancedTeam:${teamName}:${year}`, 6 * HOUR, () =>
                 fetchFromCFBD(`/stats/season/advanced?year=${year}&team=${encodeURIComponent(school)}`),
-            USER_POOL).catch(error => {
+            userPoolOptions()).catch(error => {
                 degraded = true;
                 console.warn(`⚠️ No advanced stats for ${teamName}: ${error.message}`);
                 return null;
@@ -1068,7 +1220,7 @@ app.get('/api/coach/:id', async (req, res) => {
         // seasons that matched its query.
         const full = await optional(cached(`coach:${id}`, coldTTL, () => fetchFromCFBD(
             `/coaches?firstName=${encodeURIComponent(row.firstName || '')}&lastName=${encodeURIComponent(row.lastName || '')}`
-        ), USER_POOL), 8000, `coach ${id}`);
+        ), userPoolOptions()), 8000, `coach ${id}`);
         const match = (full.value || []).find(sameId);
 
         edgeCacheFor(res, !match, ...COLD_EDGE);
@@ -1100,7 +1252,7 @@ function getDraftYear(year) {
         const directory = await getDirectory(seasons.footballSeasonYear());
         const rows = await fetchFromCFBD(`/draft/picks?year=${year}`);
         return (Array.isArray(rows) ? rows : []).map(row => history.slimPick(row, directory.canonical));
-    });
+    }, SHARED_CORE);
 }
 
 // The all-time series between two FBS teams: record, streak, every game.
@@ -1130,7 +1282,7 @@ app.get('/api/matchup', async (req, res) => {
         const school1 = encodeURIComponent(cfbdSchool(directory, a));
         const school2 = encodeURIComponent(cfbdSchool(directory, b));
         const row = await cached(`matchup:${a}|${b}`, COLD_TTL, () =>
-            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), USER_POOL);
+            fetchFromCFBD(`/teams/matchup?team1=${school1}&team2=${school2}`), userPoolOptions());
 
         // A new game is added at most weekly, so a day's cache is enough.
         edgeCache(res, COLD_EDGE[0], 7 * 24 * 3600);
@@ -1158,8 +1310,8 @@ app.get('/api/playoffs', async (req, res) => {
         }
 
         const directory = await getDirectory(current);
-        const row = await cached(`playoffs:${year}`, value => (value && value.status === 'completed' ? FROZEN_TTL : SEASON_TTL), () =>
-            fetchFromCFBD(`/playoffs/cfp?year=${year}`));
+        const row = await cached(`playoffs:${year}`, value => (value && value.status === 'completed' ? FROZEN_TTL : effectiveSeasonTTL()), () =>
+            fetchFromCFBD(`/playoffs/cfp?year=${year}`), SHARED_CORE);
         const bracket = history.playoffBracket(row, directory.canonical);
         if (!bracket) {
             return res.status(404).json({ error: 'No bracket for that season', year });
@@ -1185,7 +1337,7 @@ app.get('/api/team/:team/conferences', async (req, res) => {
         }
         const school = cfbdSchool(directory, team);
         const rows = await cached(`conferences:${team}`, coldTTL, () =>
-            fetchFromCFBD(`/conferences/affiliations?team=${encodeURIComponent(school)}`), USER_POOL);
+            fetchFromCFBD(`/conferences/affiliations?team=${encodeURIComponent(school)}`), userPoolOptions());
 
         edgeCache(res, ...FROZEN_EDGE);
         res.json({ team, conferences: history.conferenceHistory(rows) });
@@ -1204,7 +1356,7 @@ app.get('/api/draft/:team', async (req, res) => {
         }
         const school = cfbdSchool(directory, team);
         const rows = await cached(`draftSchool:${team}`, coldTTL, () =>
-            fetchFromCFBD(`/draft/picks?school=${encodeURIComponent(school)}`), USER_POOL);
+            fetchFromCFBD(`/draft/picks?school=${encodeURIComponent(school)}`), userPoolOptions());
         const picks = (Array.isArray(rows) ? rows : []).map(row => history.slimPick(row, directory.canonical));
 
         // Draft history changes once a year (late April).
@@ -1509,7 +1661,7 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
         // briefly; if both fail, surface a 503 upstream outage.
         const advanced = await cached(
             `advancedPlayers:${teamName}:${year}`,
-            result => (result.incomplete ? 30 * 1000 : STATS_TTL),
+            result => (result.incomplete ? 30 * 1000 : effectiveStatsTTL()),
             async () => {
                 const school = encodeURIComponent(cfbdSchool(directory, teamName));
                 let failures = 0;
@@ -1530,7 +1682,7 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
                 }
                 return { players: mergeAdvancedStats(ppaData, usageData, teamName, year), incomplete: failures > 0 };
             },
-            USER_POOL
+            userPoolOptions()
         );
         const teamPlayers = advanced.players;
 
@@ -1561,7 +1713,7 @@ app.get('/api/roster/:team', async (req, res) => {
             });
         }
 
-        const rosterPlayers = await cached(`roster:${teamName}:${year}`, STATS_TTL, async () => {
+        const rosterPlayers = await cached(`roster:${teamName}:${year}`, effectiveStatsTTL(), async () => {
             const school = encodeURIComponent(cfbdSchool(directory, teamName));
             const roster = await fetchFromCFBD(`/roster?team=${school}&year=${year}`);
 
@@ -1592,7 +1744,7 @@ app.get('/api/roster/:team', async (req, res) => {
                 return a.name.localeCompare(b.name);
             });
             return mapped;
-        }, USER_POOL);
+        }, userPoolOptions(year < seasons.footballSeasonYear() && isQuotaCritical()));
 
         edgeCache(res, 1800, 6 * 3600);
         res.json({
@@ -1646,6 +1798,7 @@ app.post('/api/refresh', async (req, res) => {
         expireCached('portal:');
         expireCached('transfers:');
         expireCached('portalSummary:');
+        expireCached('portalBios:');
         const cycles = await resolveCycles();
         const transfers = await getTransfers(cycles.defaultCycle);
         const beforeVersion = prevVersions[cycles.defaultCycle] || 0;
@@ -1718,6 +1871,7 @@ app.post('/api/push/register', lookupLimiter, async (req, res) => {
 // Unregister an iOS device from push alerts.
 app.delete('/api/push/register/:deviceId', lookupLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    if (pushStoreUnavailable(res)) return;
     const deviceId = safeDecode(req.params.deviceId || '').trim();
     if (!deviceId) return res.status(400).json({ error: 'Missing deviceId' });
     try {
@@ -1744,7 +1898,7 @@ async function handlePushPoll(req, res) {
             return res.json({ ok: true, skipped: 'degraded', pushEnabled: isPushEnabled() });
         }
         const cycle = cycles.defaultCycle;
-        const transfers = await getTransfers(cycle);
+        const transfers = await getTransfersForPoll(cycle);
         const current = buildSnapshot(transfers);
 
         const sender = createApnsSender();
@@ -1757,6 +1911,15 @@ async function handlePushPoll(req, res) {
         if (result.skipped) {
             console.warn(`⚠️ push poll skipped: ${result.skipped}` +
                 (result.skipped === 'shrunk' ? ` (${result.currentCount} entries vs ${result.previousCount} last poll)` : ''));
+        }
+        // Keep shared monthly CFBD quota fresh at most once every 30 min (2 calls/hr)
+        // so every serverless instance knows when to activate conservation/critical modes.
+        if (isConfigured()) {
+            keepAlive(
+                cached('cfbd:usage', 30 * MINUTE, () => loadUsage(fetchFromCFBD), SHARED_CORE)
+                    .then(usage => recordObservedQuota(usage))
+                    .catch(() => {})
+            );
         }
         res.json({ ...result, pushEnabled: isPushEnabled() });
     } catch (error) {
