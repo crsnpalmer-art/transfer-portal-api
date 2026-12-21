@@ -207,7 +207,7 @@ test('a run killed partway waits before downloading the same thing again', async
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(src.take().length, 1);
 
-    await backend.command(['DEL', 'pt:data:v1:lock']); // the lock expires on its own after two minutes
+    await backend.command(['DEL', 'pt:data:v1:lock']); // the lock expires on its own
     const next = createPlayerArchive({}, { backend, log: quietLog });
     await next.run({ season: SEASON, fetchFromCFBD: src.fetchFromCFBD, now: now + HOUR });
     assert.equal(src.take().filter(e => e.startsWith('/games')).length, 0);
@@ -226,6 +226,15 @@ test('when a new season starts, last season becomes a saved past season', async 
     assert.deepEqual(calls.filter(e => e.startsWith('/roster')).sort(), [`/roster?year=${SEASON}`, `/roster?year=${SEASON + 1}`]);
     const [ty] = await archive.search('ty simpson', SEASON + 1, { currentOnly: true });
     assert.deepEqual(ty.teamStints.map(s => [s.team, s.startYear, s.endYear]), [['Alabama', SEASON - 1, SEASON - 1], ['Texas', SEASON, SEASON + 1]]);
+});
+
+test('time limits fit inside the function, and locks outlast it', () => {
+    const { maxDuration } = require('../vercel.json').functions['api/index.js'];
+    const { LIMITS } = require('../lib/playerArchive');
+    assert.ok(LIMITS.budgetMs + LIMITS.downloadMs <= LIMITS.deadlineMs, 'a download that starts in time can use its full timeout');
+    assert.ok(LIMITS.deadlineMs + 20 * 1000 <= maxDuration * 1000, 'time is left to save');
+    assert.ok(LIMITS.lockSeconds > maxDuration);
+    assert.ok(require('../lib/pushJobs').LOCK_TTL_SECONDS > maxDuration);
 });
 
 test('two runs at once do not both download', async () => {

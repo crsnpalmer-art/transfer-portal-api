@@ -735,7 +735,7 @@ function getCoachIndex(season) {
 // One class of high-school recruits, trimmed to the fields served. A class
 // that has already signed changes rarely and is kept for a week. The full
 // class is a large CFBD answer that can take over 15 s on a cold call, so it
-// gets 25 s and one retry on timeout (within the 60 s maxDuration).
+// gets 25 s and one retry on timeout (well within maxDuration).
 const RECRUITS_TIMEOUT_MS = 25000;
 function getRecruits(year) {
     const keep = year < currentClassYear() ? FROZEN_TTL : COLD_TTL;
