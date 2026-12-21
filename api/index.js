@@ -22,6 +22,7 @@ const { isPushEnabled, createApnsSender } = require('../lib/apns');
 const { DEVICE_ID_RE, validateRegistrationPayload, createPushStore } = require('../lib/pushStore');
 const { runPoll, runDigests } = require('../lib/pushJobs');
 const { featureFlags } = require('../lib/features');
+const { getPlayerArchive } = require('../lib/playerArchive');
 
 const app = express();
 app.disable('x-powered-by');
@@ -54,9 +55,9 @@ app.use(['/api/players/search', '/api/player', '/api/career', '/api/matchup', '/
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 
-const PORTAL_TTL = 5 * MINUTE;        // transfer feed
+const PORTAL_TTL = 9 * MINUTE;        // transfer feed: fresh for every 10-minute alert poll
 const PORTAL_CONSERVE_TTL = 15 * MINUTE;
-const SEASON_TTL = 30 * MINUTE;       // records, polls, ratings, team stats
+const SEASON_TTL = 30 * MINUTE;       // records, polls, ratings, team stats around games
 const SEASON_CONSERVE_TTL = 4 * HOUR;
 const STATS_TTL = 30 * MINUTE;        // per-team player stats and rosters
 const STATS_CONSERVE_TTL = 4 * HOUR;
@@ -599,7 +600,9 @@ const SEASON_MODEL_CALLS = 10;
 function getSeasonModel(year) {
     const keep = model => {
         if (model.incomplete) return 2 * MINUTE;
-        return year < seasons.footballSeasonYear() ? COLD_TTL : effectiveSeasonTTL();
+        if (year < seasons.footballSeasonYear()) return COLD_TTL;
+        // Records and ratings only move when games are played.
+        return seasonData.hasGamesAround(model.games) ? effectiveSeasonTTL() : SEASON_CONSERVE_TTL;
     };
     return cached(`season:${year}`, keep, async () => {
         const directory = await getDirectory(year);
@@ -676,7 +679,9 @@ function seasonEdgeCache(res, year, model, degraded) {
     edgeCacheFor(res, isDegraded, ...(frozen ? FROZEN_EDGE : SEASON_EDGE));
 }
 
-function getTeamPlayerStats(directory, team, year) {
+async function getTeamPlayerStats(directory, team, year) {
+    const saved = await getPlayerArchive().teamStats(cfbdSchool(directory, team), year, seasons.footballSeasonYear());
+    if (saved) return saved.map(player => ({ ...player, team }));
     const ttl = year < seasons.footballSeasonYear() ? FROZEN_TTL : effectiveStatsTTL();
     return cached(`playerStats:${team}:${year}`, ttl, async () => {
         const school = cfbdSchool(directory, team);
@@ -785,7 +790,11 @@ function usableName(name) {
     return players.normalizeName(name).replace(/ /g, '').length >= 3;
 }
 
-function searchPlayers(name) {
+async function searchPlayers(name) {
+    return await getPlayerArchive().search(name, seasons.footballSeasonYear()) || searchPlayersLive(name);
+}
+
+function searchPlayersLive(name) {
     const key = players.normalizeName(name);
     return cached(`playerSearch:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}`, { timeoutMs: 15000 }),
@@ -793,7 +802,9 @@ function searchPlayers(name) {
 }
 
 // Player search limited to one season's rosters (the current players).
-function searchPlayersInSeason(term, year) {
+async function searchPlayersInSeason(term, year) {
+    const saved = await getPlayerArchive().search(term, year, { currentOnly: true });
+    if (saved) return saved;
     const key = players.normalizeName(term);
     return cached(`playerSearch:${year}:${key}`, PLAYER_TTL, () =>
         fetchFromCFBD(`/player/search?searchTerm=${encodeURIComponent(key)}&year=${year}`, { timeoutMs: 15000 }),
@@ -881,6 +892,7 @@ app.get('/api/health', async (req, res) => {
         quotaConservation: isConservingQuota(),
         quotaCritical: isQuotaCritical(),
         lookupAllowanceToday: isQuotaCritical() ? lookupAllowance() : null,
+        savedPlayers: await getPlayerArchive().status(seasons.footballSeasonYear(now)),
         cfbd
     });
 });
@@ -1487,8 +1499,10 @@ async function lookupPlayer(name, teamParam) {
     const season = seasons.footballSeasonYear();
     const directory = await getDirectory(season);
     const knownTeam = teamParam ? directory.canonical(teamParam) : null;
-    const results = await searchPlayers(name);
-    const player = players.pickSearchResult(results, name, knownTeam, directory.canonical);
+    const pick = rows => players.pickSearchResult(rows, name, knownTeam, directory.canonical);
+    const saved = await getPlayerArchive().search(name, season);
+    // Someone missing from the saved rosters is still looked up at the source.
+    const player = (saved && pick(saved)) || pick(await searchPlayersLive(name));
     if (!player) return { directory, knownTeam, player: null, career: [] };
     // CFBD sometimes merges an older same-named player's seasons into the
     // record; keep the seven seasons up to the most recent one.
@@ -2076,6 +2090,27 @@ async function handlePushDigests(req, res) {
 }
 app.get('/api/push/digests', handlePushDigests);
 app.post('/api/push/digests', handlePushDigests);
+
+// Twice an hour (vercel.json crons): download whatever changed into our saved
+// copy of rosters and player stats. Most runs find nothing to do and make no
+// CFBD call (see lib/playerArchive.js).
+const BACKFILL_MIN_REMAINING = 1000;
+async function handleArchiveRefresh(req, res) {
+    res.set('Cache-Control', 'no-store');
+    if (!cronGuard(req, res)) return;
+    if (!isConfigured()) return res.status(503).json({ error: 'CFBD not configured' });
+    try {
+        res.json(await getPlayerArchive().run({
+            season: seasons.footballSeasonYear(),
+            fetchFromCFBD,
+            allowPast: !observedQuota || observedQuota.remaining >= BACKFILL_MIN_REMAINING
+        }));
+    } catch (error) {
+        sendError(res, 'GET /api/archive/refresh', error, 'Failed to refresh saved player data');
+    }
+}
+app.get('/api/archive/refresh', handleArchiveRefresh);
+app.post('/api/archive/refresh', handleArchiveRefresh);
 
 // Always respond with JSON + no-store for unmatched routes and middleware errors.
 app.use((req, res) => {

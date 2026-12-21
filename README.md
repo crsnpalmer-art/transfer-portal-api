@@ -36,6 +36,7 @@ All `GET` unless noted. Most take an optional `year` (a portal cycle).
 | `/api/draft/:team` | Every NFL draft pick from a school: totals, first-rounders, picks by year |
 | `POST /api/refresh` | Force a fresh transfer feed (see below) |
 | `POST /api/push/register`, `DELETE /api/push/register/:deviceId` | Register or remove an iOS device's APNs token and alert preferences |
+| `GET`/`POST /api/archive/refresh` | Vercel Cron job (twice an hour): downloads changed rosters and player stats into our saved copy. Same auth as the push jobs |
 | `GET`/`POST /api/push/poll`, `GET`/`POST /api/push/digests` | Vercel Cron jobs (every 10 min / hourly, see `vercel.json`): snapshot diffing with a 2-poll flap guard, shrink guard and store lock; digests plus catch-up summaries of alerts held for quiet hours or the daily cap. `Authorization: Bearer $CRON_SECRET`; dry-run unless `ENABLE_PUSH=true` |
 | `/legal/terms`, `/legal/privacy` | Legal pages |
 
@@ -66,6 +67,16 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 - **Class rankings before signing.** Until CFBD publishes team class
   rankings, `rankingSource` is `averageRating`: classes are ordered by
   average recruit rating, with fewer than five commits listed last.
+- **Saved player data.** Player search, careers and player stats are answered
+  from our own copy in Upstash (`lib/playerArchive.js`), not from CFBD.
+  `GET /api/archive/refresh` (Vercel cron, twice an hour, same auth as the push
+  jobs) downloads only what changed: each past season once, this season's
+  stats after more games finish (plus once 12 hours later for corrections),
+  this season's rosters weekly. Most runs make no CFBD call. A failed or empty
+  download keeps the last good copy and is retried after 6 hours. Until every
+  season is saved, or if storage is down or the job hasn't run for 2 days,
+  lookups go to CFBD as before. Progress is `savedPlayers` in `/api/health`.
+  CFBD allows two player-stats calls at once, so downloads run one at a time.
 - **CFBD quota.** 75,000 calls a month. `/api/health` shows what's left;
   the `/info` calls it makes don't count against it.
   From 90% used, player search, careers, matchups and past seasons are served
@@ -104,7 +115,7 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL`, `KV_REST_API_TOKEN` from a Vercel Storage–linked Upstash database) | Required for push in production (push routes answer 503 on the memory fallback there). Persistent push devices, snapshots, locks, dedupe, and shared cross-instance gzipped L2 cache (`pt:cache:*`) for CFBD datasets across serverless runs. |
 | `CFBD_CONSERVE_QUOTA`, `QUOTA_CONSERVE_PERCENT` | Optional. Forces quota conservation mode (`true`/`false`) or adjusts the auto-activation threshold (default `85`% monthly CFBD usage): stretches portal/season TTLs and skips unpublished next-season returning production calls. |
 | `QUOTA_LIVE_RESERVE_PER_DAY` | Optional. CFBD calls a day held back for the live feed once the quota is critical (default 300). |
-| `CRON_SECRET` | Bearer token Vercel Cron sends to `/api/push/poll` and `/api/push/digests`. Required in production (503 when unset); elsewhere falls back to `REFRESH_SECRET`. |
+| `CRON_SECRET` | Bearer token Vercel Cron sends to `/api/push/poll`, `/api/push/digests` and `/api/archive/refresh`. Required in production (503 when unset); elsewhere falls back to `REFRESH_SECRET`. |
 | `PORT` | Local port for `npm run dev` (3001). |
 
 ## Development
