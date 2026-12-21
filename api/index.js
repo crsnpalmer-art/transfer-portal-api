@@ -72,12 +72,18 @@ const EMPTY_TTL = 12 * HOUR;          // unpublished future datasets wait 12h in
 // - At >=85% monthly CFBD usage (`isConservingQuota`), stretches TTLs and skips
 //   optional unpublished enrichments.
 // - At >=90% monthly CFBD usage (`isQuotaCritical`), protects the final 10% for
-//   live Transfer Portal & push updates by serving long-tail historical lookups
-//   (player careers, coach careers, matchups, past seasons) from cache only.
+//   live Transfer Portal & push updates. Long-tail lookups (player search and
+//   careers, coach careers, matchups, past seasons) come from cache first, and
+//   a miss may only spend from a daily allowance (`lookupAllowance`).
 const QUOTA_CONSERVE_DEFAULT_PERCENT = 85;
 const QUOTA_CRITICAL_DEFAULT_PERCENT = 90;
 const QUOTA_SYNC_INTERVAL_MS = 5 * MINUTE;
+// CFBD calls a day kept back for the live feed, season pages and push polls
+// while the quota is critical (about 90 portal loads plus season and roster data).
+const QUOTA_LIVE_RESERVE_DEFAULT_PER_DAY = 300;
+const DAY_MS = 24 * HOUR;
 let observedQuotaPercent = null;
+let observedQuota = null; // { remaining, resetsAt } from the same reading
 let lastQuotaSyncAt = 0;
 
 function quotaConserveThreshold() {
@@ -109,6 +115,38 @@ function recordObservedQuota(usage) {
         ? usage.quota.percentUsed
         : null;
     if (pct !== null) observedQuotaPercent = pct;
+    if (usage && usage.quota && Number.isFinite(usage.quota.remaining)) {
+        observedQuota = { remaining: usage.quota.remaining, resetsAt: Date.parse(usage.quota.resetsAt) };
+    }
+}
+
+function liveReservePerDay() {
+    const raw = Number(process.env.QUOTA_LIVE_RESERVE_PER_DAY);
+    return Number.isFinite(raw) && raw >= 0 && process.env.QUOTA_LIVE_RESERVE_PER_DAY ? raw : QUOTA_LIVE_RESERVE_DEFAULT_PER_DAY;
+}
+
+// How many CFBD calls today may go to long-tail lookups while the quota is
+// critical: what is left after holding back the live reserve for every day
+// until the reset, split evenly over those days. 0 when the quota is unknown.
+function lookupAllowance(now = Date.now()) {
+    if (!observedQuota) return 0;
+    const today = new Date(now);
+    const resetsAt = Number.isFinite(observedQuota.resetsAt) && observedQuota.resetsAt > now
+        ? observedQuota.resetsAt
+        : Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1);
+    const days = Math.max(1, Math.ceil((resetsAt - now) / DAY_MS));
+    return Math.max(0, Math.floor((observedQuota.remaining - liveReservePerDay() * days) / days));
+}
+
+// Takes `cost` calls from today's shared allowance. False (serve cache only)
+// when it is used up, or when there is no shared store to count in.
+async function spendLookupAllowance(cost) {
+    const allowance = lookupAllowance();
+    if (allowance < cost) return false;
+    const shared = getSharedCache();
+    if (!shared || !shared.enabled) return false;
+    const day = new Date().toISOString().slice(0, 10);
+    return shared.spend(`lookupAllowance:${day}`, cost, allowance, 2 * 24 * 3600);
 }
 
 // Passively syncs observed monthly CFBD quota from the shared Upstash L2 cache
@@ -138,7 +176,10 @@ const LIVE_EDGE = [900, 3600];                       // a playoff bracket being 
 // go in the `user` pool so they can never evict shared core datasets.
 const SHARED_CORE = { shared: true };
 const USER_POOL = { pool: 'user', shared: true };
-const userPoolOptions = (cacheOnly = isQuotaCritical()) => (cacheOnly ? { ...USER_POOL, cacheOnly: true } : USER_POOL);
+// `cost` is how many CFBD calls the loader makes.
+const userPoolOptions = (cacheOnly = isQuotaCritical(), cost = 1) => (cacheOnly
+    ? { ...USER_POOL, cacheOnly: true, allowLoad: () => spendLookupAllowance(cost) }
+    : USER_POOL);
 
 // CFBD's transfer portal data starts with the 2021 cycle.
 const FIRST_PORTAL_CYCLE = 2021;
@@ -243,9 +284,37 @@ function loadPortalRows(year, { forceReload = false } = {}) {
     return cached(
         `portal:${year}`,
         ttl,
-        () => fetchFromCFBD(`/player/portal?year=${year}`),
+        async () => {
+            const rows = await fetchFromCFBD(`/player/portal?year=${year}`);
+            // CFBD sometimes answers 200 with an empty list. Once a cycle has
+            // opened that is a failed call, not an empty portal.
+            if ((!Array.isArray(rows) || rows.length === 0) && await hasCycleOpened(year)) {
+                const error = new Error(`CFBD returned no portal entries for ${year}`);
+                error.upstream = true;
+                throw error;
+            }
+            return rows;
+        },
         forceReload ? { ...SHARED_CORE, forceReload: true } : SHARED_CORE
     );
+}
+
+// Remembers, across instances, that a cycle has reached PORTAL_MIN_ENTRIES.
+const CYCLE_OPEN_TTL = 300 * 24 * HOUR;
+const cycleOpenKey = year => `cycleOpen:${year}`;
+function rememberCycleOpen(year) {
+    return cached(cycleOpenKey(year), CYCLE_OPEN_TTL, async () => true, SHARED_CORE);
+}
+
+function hasCycleOpened(year) {
+    return cached(cycleOpenKey(year), CYCLE_OPEN_TTL, async () => true, { ...SHARED_CORE, cacheOnly: true })
+        .catch(() => false);
+}
+
+// Used only when the cycle can't be checked: it opened earlier, or it is past
+// the point in the year (December to July) when every cycle has opened.
+async function isCycleKnownOpen(year, now) {
+    return now.getTime() >= Date.UTC(year - 1, 11, 1) || hasCycleOpened(year);
 }
 
 // Which portal cycle to serve by default, and what state each cycle is in.
@@ -256,9 +325,14 @@ async function resolveCycles(now = new Date(), { forceReload = false } = {}) {
     try {
         const rows = await loadPortalRows(target, { forceReload });
         targetEntries = Array.isArray(rows) ? rows.length : 0;
+        if (targetEntries >= PORTAL_MIN_ENTRIES) await rememberCycleOpen(target);
     } catch (error) {
         degraded = true;
         console.warn(`⚠️ Could not check the ${target} cycle: ${error.message}`);
+        // A cycle that has opened stays open. Falling back to last year's would
+        // show every player as already transferred, so keep the target and let
+        // the feed itself fail: the apps then keep showing their saved copy.
+        if (await isCycleKnownOpen(target, now)) targetEntries = PORTAL_MIN_ENTRIES;
     }
     const context = { target, targetEntries, minEntries: PORTAL_MIN_ENTRIES };
     return {
@@ -521,6 +595,7 @@ function portalSummaryByTeam(transfers) {
 // Records, polls, ratings, team stats and games for one season, combined.
 // `model.incomplete` is true when any CFBD call failed; such a model is never
 // given the long cache a completed season otherwise gets.
+const SEASON_MODEL_CALLS = 10;
 function getSeasonModel(year) {
     const keep = model => {
         if (model.incomplete) return 2 * MINUTE;
@@ -567,6 +642,7 @@ function getSeasonModel(year) {
     }, {
         shared: true,
         cacheOnly: year < seasons.footballSeasonYear() && isQuotaCritical(),
+        allowLoad: () => spendLookupAllowance(SEASON_MODEL_CALLS),
         serialize: seasonData.serializeSeasonModel,
         deserialize: async wire => seasonData.deserializeSeasonModel(wire, await getDirectory(year)),
         sharedTtl: model => (model.incomplete ? 0 : keep(model))
@@ -804,6 +880,7 @@ app.get('/api/health', async (req, res) => {
         cfbdConfigured: isConfigured(),
         quotaConservation: isConservingQuota(),
         quotaCritical: isQuotaCritical(),
+        lookupAllowanceToday: isQuotaCritical() ? lookupAllowance() : null,
         cfbd
     });
 });
@@ -1717,7 +1794,7 @@ app.get('/api/advanced-stats/:team', async (req, res) => {
                 }
                 return { players: mergeAdvancedStats(ppaData, usageData, teamName, year), incomplete: failures > 0 };
             },
-            userPoolOptions()
+            userPoolOptions(isQuotaCritical(), 2)
         );
         const teamPlayers = advanced.players;
 

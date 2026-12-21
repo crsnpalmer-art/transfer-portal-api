@@ -68,6 +68,14 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
   average recruit rating, with fewer than five commits listed last.
 - **CFBD quota.** 75,000 calls a month. `/api/health` shows what's left;
   the `/info` calls it makes don't count against it.
+  From 90% used, player search, careers, matchups and past seasons are served
+  from cache, and a miss spends from a shared daily allowance: the calls left
+  after reserving `QUOTA_LIVE_RESERVE_PER_DAY` for every day until the reset,
+  split evenly (`lookupAllowanceToday` in `/api/health`). When it runs out they
+  answer 503 with `quotaLimited: true` until the next UTC day.
+- **An open cycle stays open.** Once a cycle has reached `PORTAL_MIN_ENTRIES`
+  (or from December on), a failed or empty CFBD answer returns 503 instead of
+  falling back to last year's cycle, so apps keep their saved feed.
 - **Counts leave out Withdrawn.** Team totals and net change count active
   portal entries only; players who withdrew are still listed
   (`lib/transfers.js`).
@@ -95,6 +103,7 @@ Errors are `{ "error": "..." }` with no internal details, never cached on 5xx (n
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY`, `APNS_BUNDLE_ID` | Required for live APNs pushes (Apple `.p8` auth key, team ID, bundle ID). |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL`, `KV_REST_API_TOKEN` from a Vercel Storage–linked Upstash database) | Required for push in production (push routes answer 503 on the memory fallback there). Persistent push devices, snapshots, locks, dedupe, and shared cross-instance gzipped L2 cache (`pt:cache:*`) for CFBD datasets across serverless runs. |
 | `CFBD_CONSERVE_QUOTA`, `QUOTA_CONSERVE_PERCENT` | Optional. Forces quota conservation mode (`true`/`false`) or adjusts the auto-activation threshold (default `85`% monthly CFBD usage): stretches portal/season TTLs and skips unpublished next-season returning production calls. |
+| `QUOTA_LIVE_RESERVE_PER_DAY` | Optional. CFBD calls a day held back for the live feed once the quota is critical (default 300). |
 | `CRON_SECRET` | Bearer token Vercel Cron sends to `/api/push/poll` and `/api/push/digests`. Required in production (503 when unset); elsewhere falls back to `REFRESH_SECRET`. |
 | `PORT` | Local port for `npm run dev` (3001). |
 

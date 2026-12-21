@@ -5,6 +5,7 @@ const http = require('node:http');
 
 const {
     buildSnapshot,
+    dedupeKey,
     diffSnapshots,
     detectTrends,
     MISSING_GRACE_MS
@@ -836,4 +837,53 @@ test('L4: DELETE /api/push/register/:deviceId validates deviceId format', async 
     } finally {
         await new Promise(resolve => server.close(resolve));
     }
+});
+
+test('a decommitment alerts once, naming the school the player left, and a later recommit alerts too', () => {
+    const feed = (status, destination) => ({
+        'Alabama-Ty Simpson': {
+            id: 'Alabama-Ty Simpson', name: 'Ty Simpson', position: 'QB', rating: 93, stars: 4,
+            status, destination, origin: 'Alabama', involvesFBS: true
+        }
+    });
+    const sent = new Set();
+    let state = { nextSnapshot: {}, nextPending: {} };
+    // One poll, dropping keys already claimed exactly as runPoll does.
+    const poll = (status, destination) => {
+        state = diffSnapshots({
+            previous: state.nextSnapshot, pending: state.nextPending,
+            current: feed(status, destination), cycle: 2027
+        });
+        const fresh = state.events.filter(e => !sent.has(e.dedupeKey));
+        fresh.forEach(e => sent.add(e.dedupeKey));
+        return fresh.map(e => e.type);
+    };
+
+    assert.deepEqual(poll('Entered', null), ['player_entered']);
+    assert.deepEqual(poll('Committed', 'Texas'), ['player_committed']);
+    assert.deepEqual(poll('Entered', null), [], 'a one-poll glitch stays quiet');
+    assert.deepEqual(poll('Entered', null), ['player_decommitted']);
+    const decommit = state.events[0];
+    assert.equal(decommit.previousDestination, 'Texas');
+    assert.deepEqual(poll('Entered', null), []);
+    assert.deepEqual(poll('Committed', 'Texas'), ['player_committed']);
+
+    const device = favoriteTeams => ({
+        deviceId: 'device-1', favoriteTeams, watchedPlayers: [],
+        preferences: { isEnabled: true, teamCommitsOnly: true, topRatedMoves: false, quietHoursEnabled: false }
+    });
+    const routed = routeEventsForDevice({ device: device(['Texas']), events: [decommit] });
+    assert.equal(routed.immediate.length, 1);
+    assert.equal(routed.immediate[0].title, 'Texas Decommitment');
+    assert.match(routed.immediate[0].body, /Ty Simpson \(93\) decommitted from Texas and is back in the transfer portal\./);
+    assert.equal(routeEventsForDevice({ device: device(['Ohio State']), events: [decommit] }).immediate.length, 0);
+});
+
+test('re-running a poll whose state was not saved produces the same decommitment key', () => {
+    const previous = { a: { status: 'Committed', destination: 'Texas' } };
+    const pending = { a: { status: 'Entered', destination: null } };
+    const current = { a: { id: 'a', name: 'A', status: 'Entered', destination: null, origin: 'Alabama' } };
+    const keys = [1, 2].map(() => diffSnapshots({ previous, pending, current, cycle: 2027 }).events[0].dedupeKey);
+    assert.equal(keys[0], keys[1]);
+    assert.notEqual(keys[0], dedupeKey(2027, 'a', 'Entered', null));
 });

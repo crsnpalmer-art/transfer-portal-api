@@ -356,3 +356,74 @@ test('H5: resolvePortalBios uses hasFreshCached so expired rosterIndex reuses L2
     assert.equal((await cold.json()).cycle.bios.matched, 1);
     assert.equal(cfbdUrls.some(u => u.includes('/roster')), false, 'warm fast path should have repopulated shared L2 portalBios');
 }));
+
+test('a failed or empty portal call never switches an open cycle back to last year', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = fullCfbd;
+    const open = await (await fetch(`${base}/api/transfers`)).json();
+    assert.equal(open.season, TARGET_CYCLE);
+    await new Promise(r => setImmediate(r));
+
+    const portal = answer => url => {
+        if (url.includes(`/player/portal?year=${TARGET_CYCLE}`)) return answer;
+        return fullCfbd(url);
+    };
+    // The cached feed is gone and CFBD fails (null) or answers with nothing ([]).
+    for (const answer of [null, []]) {
+        for (const key of ['transfers', 'portal']) await mem.command(['DEL', `pt:cache:${key}:${TARGET_CYCLE}`]);
+        clearCached('');
+        cfbd = portal(answer);
+
+        const feed = await fetch(`${base}/api/transfers`);
+        assert.equal(feed.status, 503, 'an error lets the apps keep their saved feed');
+        const cycles = await (await fetch(`${base}/api/seasons`)).json();
+        assert.equal(cycles.defaultPortalCycle, TARGET_CYCLE);
+        const season = await fetch(`${base}/api/season`);
+        assert.equal(season.status, 200, 'season pages still load without portal counts');
+    }
+}));
+
+// Last in the file: it leaves an observed quota behind in the app module.
+test('critical quota still answers player lookups until the daily allowance is spent, and never touches the live reserve', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    const resetAt = new Date(Date.now() + 9.5 * 24 * 3600 * 1000).toISOString();
+    process.env.CFBD_API_KEY = 'test-key'; // health reads the quota only when configured
+    let remaining = 3040; // 10 days x 300 reserved leaves 40, so 4 calls a day
+    cfbd = url => {
+        if (url.endsWith('/info')) return { tierName: 'T', monthlyLimit: 75000, usedCalls: 75000 - remaining, remainingCalls: remaining, resetAt };
+        if (url.endsWith('/info/usage')) return { totals: { requests: 1 }, topEndpoints: [] };
+        return fullCfbd(url);
+    };
+    const health = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(health.quotaCritical, true);
+    assert.equal(health.lookupAllowanceToday, 4);
+
+    // A search with no match on this season's rosters also tries every season: 2 calls.
+    const search = q => fetch(`${base}/api/players/search?q=${q}`);
+    assert.equal((await search('smith')).status, 200);
+    clearCached('playerSearch');
+    assert.equal((await search('jones')).status, 200);
+    clearCached('playerSearch');
+
+    cfbdUrls = [];
+    const blocked = await search('brown');
+    assert.equal(blocked.status, 503);
+    assert.equal((await blocked.json()).quotaLimited, true);
+    assert.equal(cfbdUrls.some(u => u.includes('/player/search')), false);
+
+    // An answer already paid for is still served, and the live feed still loads.
+    await new Promise(r => setImmediate(r));
+    assert.equal((await search('smith')).status, 200);
+    assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+
+    // Only the reserve is left: no lookups at all.
+    remaining = 2900;
+    clearCached('cfbd:usage');
+    await mem.command(['DEL', 'pt:cache:cfbd:usage']);
+    const low = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(low.lookupAllowanceToday, 0);
+    assert.equal((await search('davis')).status, 503);
+    delete process.env.CFBD_API_KEY;
+}));
