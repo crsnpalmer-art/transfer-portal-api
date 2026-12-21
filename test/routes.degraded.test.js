@@ -23,7 +23,9 @@ global.fetch = (url, ...rest) => {
     }));
 };
 
-const { clearCached } = require('../lib/cfbd');
+const { clearCached, setSharedCache } = require('../lib/cfbd');
+const { createSharedCache } = require('../lib/sharedCache');
+const { createMemoryStore } = require('../lib/pushStore');
 const app = require('../api/index.js');
 let server;
 let base;
@@ -39,6 +41,7 @@ test.after(() => new Promise(resolve => server.close(resolve)));
 
 test.beforeEach(() => {
     clearCached();
+    setSharedCache(null);
     cfbd = () => null;
 });
 
@@ -486,4 +489,113 @@ test('unmatched routes return JSON 404 with no-store', quiet(async () => {
     assert.equal(cacheOf(res), 'no-store');
     assert.match(res.headers.get('content-type') || '', /application\/json/);
     assert.deepEqual(await res.json(), { error: 'Not found' });
+}));
+
+test('M1: historical /api/season with built-in fallback directory is marked degraded and not cached in L2 or frozen', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return null; // force built-in fallback directory
+        if (url.includes('/records?')) return [{ team: 'Alabama', total: { games: 13, wins: 13, losses: 0, ties: 0 } }];
+        return [];
+    };
+    const res = await fetch(`${base}/api/season?year=2020`);
+    assert.equal(res.status, 200);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+    await new Promise(r => setImmediate(r));
+    assert.equal(await mem.command(['GET', 'pt:cache:season:2020']), null, 'incomplete fallback-directory season must not write to L2');
+}));
+
+test('M7: /api/player never attaches a same-named teammate stats when athlete IDs differ', quiet(async () => {
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/search')) {
+            return [{
+                id: 1001,
+                name: 'Chris Jones',
+                team: 'Alabama',
+                position: 'WR',
+                teamStints: [{ team: 'Alabama', startYear: 2025, endYear: 2025 }]
+            }];
+        }
+        if (url.includes('/stats/player/season')) {
+            return [
+                // Different athlete ID with the exact same name!
+                { playerId: '9999', player: 'Chris Jones', position: 'WR', category: 'receiving', statType: 'YDS', stat: '850' }
+            ];
+        }
+        return [];
+    };
+    const res = await fetch(`${base}/api/player?name=Chris%20Jones&team=Alabama`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.career[0].stats, null, 'must not attach teammate 9999 stats to athlete 1001');
+
+    // When a stat row has NO playerId, name fallback still works.
+    clearCached();
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return TEAMS;
+        if (url.includes('/player/search')) {
+            return [{
+                id: 1001,
+                name: 'Chris Jones',
+                team: 'Alabama',
+                position: 'WR',
+                teamStints: [{ team: 'Alabama', startYear: 2025, endYear: 2025 }]
+            }];
+        }
+        if (url.includes('/stats/player/season')) {
+            return [
+                { playerId: '', player: 'Chris Jones', position: 'WR', category: 'receiving', statType: 'YDS', stat: '120' }
+            ];
+        }
+        return [];
+    };
+    const fallbackRes = await fetch(`${base}/api/player?name=Chris%20Jones&team=Alabama`);
+    assert.equal(fallbackRes.status, 200);
+    const fallbackBody = await fallbackRes.json();
+    assert.equal(fallbackBody.career[0].stats.receiving.yards, 120);
+}));
+
+test('M7: /api/team/:team recovers safely when cached season model directory lacks a newly promoted FBS team', quiet(async () => {
+    // 1. Load /api/season while /teams/fbs fails -> season model caches with built-in directory (lacks "New FBS Tech").
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) return null;
+        if (url.includes('/records?')) return [{ team: 'Alabama', total: { games: 12, wins: 10, losses: 2, ties: 0 } }];
+        return [];
+    };
+    assert.equal((await fetch(`${base}/api/season?year=2025`)).status, 200);
+
+    // 2. /teams/fbs recovers with a brand-new FBS team absent from built-in directory.
+    // Clear only directory cache so season:2025 stays in L1 with the older fallback directory.
+    clearCached('directory:');
+    cfbd = url => {
+        if (url.includes('/teams/fbs')) {
+            return [...TEAMS, { id: 99999, school: 'New FBS Tech', conference: 'Conference USA', classification: 'fbs' }];
+        }
+        return [];
+    };
+    const res = await fetch(`${base}/api/team/New%20FBS%20Tech?year=2025`);
+    assert.equal(res.status, 200);
+    assert.equal(cacheOf(res), 'public, s-maxage=60, stale-while-revalidate=300');
+    const body = await res.json();
+    assert.equal(body.team, 'New FBS Tech');
+    assert.equal(body.season, 2025);
+    assert.ok(body.info && body.info.conference === 'Conference USA');
+    assert.ok(Array.isArray(body.schedule));
+}));
+
+test('L5: /api/player 404 uses brief edge cache instead of 1h + 12h SWR', quiet(async () => {
+    // Healthy CFBD directory -> 5m + 15m SWR
+    cfbd = url => (url.includes('/teams/fbs') ? TEAMS : []);
+    const healthy = await fetch(`${base}/api/player?name=Nobody%20Real`);
+    assert.equal(healthy.status, 404);
+    assert.equal(cacheOf(healthy), 'public, s-maxage=300, stale-while-revalidate=900');
+
+    // Degraded fallback directory -> 60s + 5m SWR
+    clearCached();
+    cfbd = url => (url.includes('/teams/fbs') ? null : []);
+    const degraded = await fetch(`${base}/api/player?name=Nobody%20Real`);
+    assert.equal(degraded.status, 404);
+    assert.equal(cacheOf(degraded), 'public, s-maxage=60, stale-while-revalidate=300');
 }));

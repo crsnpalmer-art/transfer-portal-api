@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 
-const { fetchFromCFBD, cached, hasCached, cacheLoadedAt, cacheVersion, expireCached, withBudget, keepAlive, isConfigured, getSharedCache } = require('../lib/cfbd');
+const { fetchFromCFBD, cached, hasFreshCached, cacheLoadedAt, cacheVersion, expireCached, withBudget, keepAlive, isConfigured, getSharedCache } = require('../lib/cfbd');
 const crypto = require('crypto');
 const { safeDecode, queryString } = require('../lib/params');
 const { LEGAL_URLS } = require('../lib/legal');
@@ -19,7 +19,7 @@ const { RETURNED_TO_TEAM, isKnownReturnee, activeCounts, totalsFor } = require('
 const { buildCorsOptions, createRateLimiter, checkCronAuth } = require('../lib/security');
 const { buildSnapshot } = require('../lib/pushDiff');
 const { isPushEnabled, createApnsSender } = require('../lib/apns');
-const { validateRegistrationPayload, createPushStore } = require('../lib/pushStore');
+const { DEVICE_ID_RE, validateRegistrationPayload, createPushStore } = require('../lib/pushStore');
 const { runPoll, runDigests } = require('../lib/pushJobs');
 const { featureFlags } = require('../lib/features');
 
@@ -238,18 +238,23 @@ function cfbdSchool(directory, team) {
     return info ? info.school : team;
 }
 
-function loadPortalRows(year) {
+function loadPortalRows(year, { forceReload = false } = {}) {
     const ttl = year < seasons.targetPortalCycle() ? COLD_TTL : effectivePortalTTL();
-    return cached(`portal:${year}`, ttl, () => fetchFromCFBD(`/player/portal?year=${year}`), SHARED_CORE);
+    return cached(
+        `portal:${year}`,
+        ttl,
+        () => fetchFromCFBD(`/player/portal?year=${year}`),
+        forceReload ? { ...SHARED_CORE, forceReload: true } : SHARED_CORE
+    );
 }
 
 // Which portal cycle to serve by default, and what state each cycle is in.
-async function resolveCycles(now = new Date()) {
+async function resolveCycles(now = new Date(), { forceReload = false } = {}) {
     const target = seasons.targetPortalCycle(now);
     let targetEntries = 0;
     let degraded = false;
     try {
-        const rows = await loadPortalRows(target);
+        const rows = await loadPortalRows(target, { forceReload });
         targetEntries = Array.isArray(rows) ? rows.length : 0;
     } catch (error) {
         degraded = true;
@@ -323,7 +328,7 @@ function bioCacheKey(fromTeam, transfer) {
 // Compact bio map for one cycle's portal entries, shared across serverless
 // instances for 6h (24h under quota conservation or completed cycles) so cold
 // instances don't re-download the 30,000-row CFBD /roster on every refresh.
-async function resolvePortalBios(year, safeRows, directory) {
+async function resolvePortalBios(year, safeRows, directory, { forceReload = false } = {}) {
     const rosterSeason = year - 1;
     const mapFromRoster = rosterIndex => {
         const bios = {};
@@ -337,14 +342,26 @@ async function resolvePortalBios(year, safeRows, directory) {
         return bios;
     };
 
-    if (hasCached(`rosterIndex:${rosterSeason}`)) {
+    const ttl = (year < seasons.targetPortalCycle() || isConservingQuota()) ? COLD_TTL : PORTAL_BIOS_TTL;
+    const biosKey = `portalBios:${year}`;
+    if (hasFreshCached(`rosterIndex:${rosterSeason}`)) {
         const rosterIndex = await getRosterIndex(rosterSeason).catch(() => null);
-        if (rosterIndex) return { included: true, bios: mapFromRoster(rosterIndex) };
+        if (rosterIndex) {
+            const fresh = { included: true, bios: mapFromRoster(rosterIndex) };
+            // Keep L1 + shared L2 portalBios warm so cold instances reuse bios without /roster.
+            if (forceReload || !hasFreshCached(biosKey)) {
+                await cached(biosKey, ttl, async () => fresh, {
+                    shared: true,
+                    sharedTtl: ttl,
+                    forceReload: true
+                }).catch(() => {});
+            }
+            return fresh;
+        }
     }
 
-    const ttl = (year < seasons.targetPortalCycle() || isConservingQuota()) ? COLD_TTL : PORTAL_BIOS_TTL;
     try {
-        const result = await cached(`portalBios:${year}`, r => (r && r.included ? ttl : 30 * 1000), async () => {
+        const result = await cached(biosKey, r => (r && r.included ? ttl : 30 * 1000), async () => {
             const rosterIndex = await withBudget(
                 getRosterIndex(rosterSeason).catch(error => {
                     console.warn(`⚠️ No roster index for ${rosterSeason}: ${error.message}`);
@@ -357,7 +374,8 @@ async function resolvePortalBios(year, safeRows, directory) {
             return { included: true, bios: mapFromRoster(rosterIndex) };
         }, {
             shared: true,
-            sharedTtl: r => (r && r.included ? ttl : 0)
+            sharedTtl: r => (r && r.included ? ttl : 0),
+            ...(forceReload ? { forceReload: true } : {})
         });
         return result || { included: false, bios: {} };
     } catch (error) {
@@ -431,18 +449,22 @@ function assembleTransfers(year, safeRows, directory, { included = false, bios =
 }
 
 // Transfer feed for one cycle, organised by team (with roster bios).
-function getTransfers(year) {
+function getTransfers(year, { forceReload = false, forceReloadPortal = false } = {}) {
     const fullTTL = transfersTTL(year);
     return cached(`transfers:${year}`, result => (result.enriched ? fullTTL : 30 * 1000), async () => {
-        const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
+        const [rows, directory] = await Promise.all([
+            loadPortalRows(year, { forceReload: forceReloadPortal }),
+            getDirectory(year)
+        ]);
         const safeRows = Array.isArray(rows) ? rows : [];
-        const bioResult = await resolvePortalBios(year, safeRows, directory);
+        const bioResult = await resolvePortalBios(year, safeRows, directory, { forceReload });
         const built = assembleTransfers(year, safeRows, directory, bioResult);
         console.log(`✅ Processed ${safeRows.length} transfers for ${Object.keys(built.teams).length} teams (${built.matched} with bios)`);
         return built;
     }, {
         shared: true,
-        sharedTtl: result => (result.enriched ? fullTTL : 0)
+        sharedTtl: result => (result.enriched ? fullTTL : 0),
+        ...(forceReload ? { forceReload: true } : {})
     });
 }
 
@@ -458,7 +480,7 @@ async function getTransfersForPoll(year) {
 // Per-team portal counts for one cycle, built from the portal feed alone. The
 // season pages only need counts and ratings, so this never waits on (or
 // downloads) the 30,000-row roster that /api/transfers uses for bios.
-function getPortalSummary(year) {
+function getPortalSummary(year, { forceReload = false } = {}) {
     return cached(`portalSummary:${year}`, transfersTTL(year), async () => {
         const [rows, directory] = await Promise.all([loadPortalRows(year), getDirectory(year)]);
         const teams = {};
@@ -473,7 +495,7 @@ function getPortalSummary(year) {
             if (toTeam && directory.isFbs(toTeam)) teamEntry(toTeam).playersIn.push(entry);
         }
         return portalSummaryByTeam({ year, teams });
-    }, SHARED_CORE);
+    }, forceReload ? { ...SHARED_CORE, forceReload: true } : SHARED_CORE);
 }
 
 // Portal activity per team, for the season summary.
@@ -540,7 +562,7 @@ function getSeasonModel(year) {
             throw error;
         }
         const model = seasonData.buildSeasonModel(year, directory, datasets);
-        model.incomplete = failures > 0;
+        model.incomplete = failures > 0 || directory.source !== 'cfbd';
         return model;
     }, {
         shared: true,
@@ -573,7 +595,7 @@ async function portalForSeason(year) {
 // at the CDN for a week; the season in progress for an hour; degraded ones
 // for a minute.
 function seasonEdgeCache(res, year, model, degraded) {
-    const isDegraded = degraded || !!model.incomplete;
+    const isDegraded = degraded || !!model.incomplete || (!!model.directory && model.directory.source !== 'cfbd');
     const frozen = year < seasons.footballSeasonYear() && !isDegraded;
     edgeCacheFor(res, isDegraded, ...(frozen ? FROZEN_EDGE : SEASON_EDGE));
 }
@@ -1069,10 +1091,13 @@ app.get('/api/team/:team', async (req, res) => {
             });
         }
         const model = await getSeasonModel(year);
-        const directory = model.directory;
+        let degraded = false;
+        const effectiveModel = model.directory.teams[teamName]
+            ? model
+            : (degraded = true, { ...model, directory: teamDirectory });
+        const directory = effectiveModel.directory;
 
         const school = cfbdSchool(directory, teamName);
-        let degraded = false;
 
         // Offseason context: head coach, returning production and the class
         // signing this season. Loaded alongside advanced stats and the portal,
@@ -1116,12 +1141,21 @@ app.get('/api/team/:team', async (req, res) => {
             ? offseason.teamClass(recruiting.value.recruits, teamName, recruiting.value.classes)
             : null;
 
-        seasonEdgeCache(res, year, model, degraded);
+        const detail = seasonData.teamDetail(effectiveModel, teamName, {
+            advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
+            portal
+        });
+        if (!detail) {
+            return res.status(404).json({
+                error: 'Team not found',
+                team: req.params.team,
+                suggestion: 'Check /api/teams for valid team names'
+            });
+        }
+
+        seasonEdgeCache(res, year, effectiveModel, degraded);
         res.json({
-            ...seasonData.teamDetail(model, teamName, {
-                advanced: Array.isArray(advancedRows) ? advancedRows[0] : null,
-                portal
-            }),
+            ...detail,
             coach: coachInfo,
             returningProduction: {
                 season: (returning.value && returning.value[teamName]) || null,
@@ -1465,7 +1499,7 @@ app.get('/api/player', async (req, res) => {
         const teamQuery = queryString(req.query.team);
         const { directory, knownTeam, player, career } = await lookupPlayer(name, teamQuery ? safeDecode(teamQuery) : null);
         if (!player) {
-            edgeCache(res, 3600);
+            edgeCacheFor(res, directory.source !== 'cfbd', 300, 900);
             return res.status(404).json({ error: 'Player not found', name, team: knownTeam });
         }
 
@@ -1503,8 +1537,9 @@ app.get('/api/player', async (req, res) => {
             }
             try {
                 const teamPlayers = await getTeamPlayerStats(directory, stint.team, stint.year);
-                const match = teamPlayers.find(p => p.id && p.id === String(player.id)) ||
-                    teamPlayers.find(p => players.normalizeName(p.name) === wanted);
+                const playerIdStr = player.id != null && player.id !== '' ? String(player.id) : null;
+                const match = (playerIdStr ? teamPlayers.find(p => p.id && p.id === playerIdStr) : null) ||
+                    teamPlayers.find(p => (!p.id || !playerIdStr) && players.normalizeName(p.name) === wanted);
                 if (match) {
                     // Keep only the stat categories the player actually has.
                     stats = {};
@@ -1799,13 +1834,25 @@ app.post('/api/refresh', async (req, res) => {
         expireCached('transfers:');
         expireCached('portalSummary:');
         expireCached('portalBios:');
-        const cycles = await resolveCycles();
-        const transfers = await getTransfers(cycles.defaultCycle);
+        const cycles = await resolveCycles(new Date(), { forceReload: true });
+        if (cycles.degraded) {
+            res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
+            return res.status(503).json({ success: false, error: 'Refresh failed (upstream unavailable)' });
+        }
+        const transfers = await getTransfers(cycles.defaultCycle, {
+            forceReload: true,
+            forceReloadPortal: cycles.defaultCycle !== cycles.target
+        });
         const beforeVersion = prevVersions[cycles.defaultCycle] || 0;
         if (cacheVersion(`portal:${cycles.defaultCycle}`) <= beforeVersion) {
             res.set('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
             return res.status(503).json({ success: false, error: 'Refresh failed (upstream unavailable)' });
         }
+        const shared = getSharedCache();
+        if (shared && shared.enabled) {
+            await shared.del(`portalSummary:${cycles.defaultCycle}`);
+        }
+        await getPortalSummary(cycles.defaultCycle, { forceReload: true }).catch(() => {});
         lastForcedRefresh = now;
 
         res.json({
@@ -1873,7 +1920,7 @@ app.delete('/api/push/register/:deviceId', lookupLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (pushStoreUnavailable(res)) return;
     const deviceId = safeDecode(req.params.deviceId || '').trim();
-    if (!deviceId) return res.status(400).json({ error: 'Missing deviceId' });
+    if (!DEVICE_ID_RE.test(deviceId)) return res.status(400).json({ error: 'Invalid deviceId' });
     try {
         const removed = await pushStore.removeDevice(deviceId);
         res.json({ ok: true, removed });
@@ -1899,12 +1946,13 @@ async function handlePushPoll(req, res) {
         }
         const cycle = cycles.defaultCycle;
         const transfers = await getTransfersForPoll(cycle);
+        const portalLoadedAt = cacheLoadedAt(`portal:${cycle}`);
         const current = buildSnapshot(transfers);
 
         const sender = createApnsSender();
         let result;
         try {
-            result = await runPoll({ store: pushStore, sender, cycle, current, now });
+            result = await runPoll({ store: pushStore, sender, cycle, current, portalLoadedAt, now });
         } finally {
             await sender.close();
         }

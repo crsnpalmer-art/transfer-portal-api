@@ -900,3 +900,24 @@ test('buildStandings: once a conference game is played it decides the order, not
     );
     assert.deepEqual(tables[0].teams.map(t => t.team), ['Alabama', 'Georgia']);
 });
+
+test('L1: buildStandings ranks 0-0 conference teams above 0-1 teams and below teams with wins', () => {
+    const tables = standingsFor(
+        [['Alabama', 'SEC'], ['LSU', 'SEC'], ['Tennessee', 'SEC'], ['Auburn', 'SEC'], ['Georgia', 'SEC']],
+        [
+            rec('Alabama', [2, 0], [1, 0]),
+            rec('LSU', [2, 1], [1, 1]),
+            rec('Tennessee', [2, 0], [0, 0]),
+            rec('Auburn', [1, 1], [0, 0]),
+            rec('Georgia', [1, 1], [0, 1])
+        ]
+    );
+    const sec = tables[0].teams;
+    assert.deepEqual(sec.map(t => [t.team, t.rank, t.tied]), [
+        ['Alabama', 1, false],
+        ['LSU', 2, false],
+        ['Tennessee', 3, true],
+        ['Auburn', 3, true],
+        ['Georgia', 5, false]
+    ]);
+});

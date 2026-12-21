@@ -32,7 +32,7 @@ global.fetch = (url, ...rest) => {
     }));
 };
 
-const { clearCached, setSharedCache } = require('../lib/cfbd');
+const { clearCached, expireCached, hasFreshCached, setSharedCache } = require('../lib/cfbd');
 const { createSharedCache } = require('../lib/sharedCache');
 const { createMemoryStore } = require('../lib/pushStore');
 const seasons = require('../lib/seasons');
@@ -257,4 +257,102 @@ test('CFBD_CRITICAL_QUOTA serves cached long-tail routes and blocks uncached his
     assert.equal(liveTransfers.status, 200);
     const liveSeason = await fetch(`${base}/api/season`);
     assert.equal(liveSeason.status, 200);
+}));
+
+test('H1: POST /api/refresh on a cold instance bypasses stale L2, returns 503 when CFBD is down, and refreshes portalSummary when up', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    process.env.REFRESH_SECRET = 'refresh-secret';
+
+    try {
+        // Warm L2 with initial portal rows (30 outgoing from Alabama) + portalSummary via /api/season.
+        cfbd = fullCfbd;
+        assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+        assert.equal((await fetch(`${base}/api/season`)).status, 200);
+        await new Promise(r => setImmediate(r));
+
+        // Cold instance + CFBD DOWN: must NOT serve stale L2 and report 200 OK.
+        clearCached('');
+        cfbd = () => null;
+        const downRes = await fetch(`${base}/api/refresh`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer refresh-secret' }
+        });
+        assert.equal(downRes.status, 503);
+
+        // Cold instance + CFBD UP with updated data (30 commits TO California): must bypass stale L2 & refresh portalSummary.
+        clearCached('');
+        cfbdUrls = [];
+        const updatedPortal = PORTAL_ROWS.map(row => ({ ...row, destination: 'California' }));
+        cfbd = url => (url.includes('/player/portal') ? updatedPortal : fullCfbd(url));
+
+        const okRes = await fetch(`${base}/api/refresh`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer refresh-secret' }
+        });
+        assert.equal(okRes.status, 200);
+        assert.equal((await okRes.json()).success, true);
+        assert.ok(cfbdUrls.some(u => u.includes('/player/portal')), 'refresh must hit CFBD on cold instance');
+        await new Promise(r => setImmediate(r));
+
+        // Another cold instance reading /api/transfers and /api/season gets refreshed portal & portalSummary from L2.
+        clearCached('');
+        cfbdUrls = [];
+        const afterTransfers = await (await fetch(`${base}/api/transfers`)).json();
+        assert.equal(afterTransfers.teams.California.playersIn.length, 30);
+
+        // Drop season L2 so /api/season re-reads portalSummary from L2.
+        await mem.command(['DEL', `pt:cache:season:${CURRENT_SEASON}`]);
+        clearCached('');
+        const afterSeason = await (await fetch(`${base}/api/season`)).json();
+        assert.equal(afterSeason.teams.California.portal.in, 30);
+    } finally {
+        delete process.env.REFRESH_SECRET;
+    }
+}));
+
+test('H5: resolvePortalBios uses hasFreshCached so expired rosterIndex reuses L2 portalBios and fresh rosterIndex populates L2', quiet(async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+    cfbd = fullCfbd;
+
+    // Initial load warms rosterIndex (L1) and portalBios (L1 + L2).
+    assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+    await new Promise(r => setImmediate(r));
+    assert.equal(hasFreshCached(`rosterIndex:${TARGET_CYCLE - 1}`), true);
+
+    // 1. Expire rosterIndex and transfers in L1 (leaving portalBios in L2).
+    // Next /api/transfers must NOT hit /roster (it checks hasFreshCached and reuses L2 portalBios).
+    expireCached('rosterIndex:');
+    expireCached('transfers:');
+    clearCached('portalBios:');
+    cfbdUrls = [];
+    const res1 = await fetch(`${base}/api/transfers`);
+    assert.equal(res1.status, 200);
+    assert.equal((await res1.json()).cycle.bios.matched, 1);
+    assert.equal(cfbdUrls.some(u => u.includes('/roster')), false, 'expired rosterIndex must not stall on /roster when L2 portalBios exists');
+
+    // 2. Fresh rosterIndex in L1 with portalBios absent from L1 & L2 must repopulate L2 portalBios.
+    clearCached('');
+    await mem.command(['DEL', `pt:cache:portalBios:${TARGET_CYCLE}`]);
+    await mem.command(['DEL', `pt:cache:transfers:${TARGET_CYCLE}`]);
+    assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+    await new Promise(r => setImmediate(r));
+    // Delete portalBios from L1 & L2 while keeping rosterIndex fresh in L1.
+    clearCached('portalBios:');
+    clearCached('transfers:');
+    await mem.command(['DEL', `pt:cache:portalBios:${TARGET_CYCLE}`]);
+    await mem.command(['DEL', `pt:cache:transfers:${TARGET_CYCLE}`]);
+    assert.equal(hasFreshCached(`rosterIndex:${TARGET_CYCLE - 1}`), true);
+
+    assert.equal((await fetch(`${base}/api/transfers`)).status, 200);
+    await new Promise(r => setImmediate(r));
+    // Verify portalBios was written back to L2 so a cold instance needs 0 /roster calls.
+    clearCached('');
+    await mem.command(['DEL', `pt:cache:transfers:${TARGET_CYCLE}`]);
+    cfbdUrls = [];
+    const cold = await fetch(`${base}/api/transfers`);
+    assert.equal(cold.status, 200);
+    assert.equal((await cold.json()).cycle.bios.matched, 1);
+    assert.equal(cfbdUrls.some(u => u.includes('/roster')), false, 'warm fast path should have repopulated shared L2 portalBios');
 }));

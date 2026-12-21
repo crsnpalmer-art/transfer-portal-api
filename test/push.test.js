@@ -11,6 +11,8 @@ const {
 } = require('../lib/pushDiff');
 const {
     isInQuietHours,
+    matchesDevice,
+    formatBatchedMoves,
     routeEventsForDevice,
     buildDigestNotification,
     isDigestDue
@@ -590,4 +592,248 @@ test('Redis credentials: UPSTASH_REDIS_REST_* first, KV_REST_API_* fallback, nev
     assert.equal(store.kind, 'upstash');
     assert.equal(store.durable, true);
     assert.equal(createPushStore({}).durable, false);
+});
+
+// ── Audit regression tests (M3, M4, M5, L2, L3, L4) ──────────────────────────
+
+test('M3: followedPositions normalize via positionGroup and #suffix watchedPlayers match base playerId', () => {
+    const dev = {
+        deviceId: 'device-m3-test-1',
+        apnsToken: 'a'.repeat(64),
+        favoriteTeams: [],
+        watchedPlayers: ['Alabama-Cam Calhoun#4891234', 'Texas-Exact Match'],
+        followedPositions: ['OT', 'cb', 'DE', 'qb'],
+        preferences: {
+            isEnabled: true,
+            deliveryMode: 'instant',
+            quietHoursEnabled: false,
+            dailyCap: 10,
+            watchedPlayerMoves: true,
+            favoriteTeamMoves: false,
+            topRatedMoves: false,
+            trendsEnabled: true,
+            timeZoneIdentifier: 'UTC'
+        }
+    };
+
+    const watchedEvent = {
+        type: 'player_committed',
+        playerId: 'Alabama-Cam Calhoun',
+        name: 'Cam Calhoun',
+        position: 'CB',
+        origin: 'Alabama',
+        destination: 'Utah',
+        rating: 88
+    };
+    assert.equal(matchesDevice(dev, watchedEvent), 'watched_player');
+
+    const digest = buildDigestNotification({
+        device: { ...dev, preferences: { ...dev.preferences, deliveryMode: 'daily_digest' } },
+        queuedEvents: [watchedEvent]
+    });
+    assert.match(digest.body, /1 watched player updated/);
+
+    const trends = [
+        { type: 'position_run', position: 'OL', title: 'OL Portal Wave', body: '8 OLs' },
+        { type: 'position_run', position: 'DB', title: 'DB Portal Wave', body: '8 DBs' },
+        { type: 'position_run', position: 'DL', title: 'DL Portal Wave', body: '8 DLs' },
+        { type: 'position_run', position: 'QB', title: 'QB Portal Wave', body: '8 QBs' },
+        { type: 'position_run', position: 'WR', title: 'WR Portal Wave', body: '8 WRs' }
+    ];
+    const routed = routeEventsForDevice({
+        device: dev,
+        events: [],
+        trends,
+        now: new Date('2027-01-03T15:00:00Z')
+    });
+    assert.deepEqual(
+        routed.immediate.map(n => n.title),
+        ['OL Portal Wave', 'DB Portal Wave', 'DL Portal Wave', 'QB Portal Wave']
+    );
+});
+
+test('M4: concurrent 403 ExpiredProviderToken retries regenerate at most one provider JWT', async () => {
+    clearProviderJWT();
+    const env = testApnsEnv();
+    const firstJwts = new Set();
+    const retryJwts = new Set();
+    let releaseFirstWave;
+    let arrived = 0;
+    const waveReady = new Promise(resolve => { releaseFirstWave = resolve; });
+
+    const sender = createApnsSender({
+        env,
+        transport: async req => {
+            if (firstJwts.size === 0 || firstJwts.has(req.jwt)) {
+                firstJwts.add(req.jwt);
+                arrived += 1;
+                if (arrived === 10) releaseFirstWave();
+                await waveReady;
+                return { status: 403, reason: 'ExpiredProviderToken' };
+            }
+            retryJwts.add(req.jwt);
+            return { status: 200, reason: null };
+        }
+    });
+
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+        sender.send({ apnsToken: `${'c'.repeat(63)}${i}`, notification: { title: 'T', body: 'B' } })));
+    assert.ok(results.every(r => r.sent));
+    assert.equal(firstJwts.size, 1);
+    assert.equal(retryJwts.size, 1, `expected 1 regenerated JWT across 10 concurrent retries, got ${retryJwts.size}`);
+});
+
+test('M5: APNs HTTP/2 sender evicts sessions on GOAWAY and settles promptly on abrupt stream close', async () => {
+    const { EventEmitter } = require('node:events');
+
+    // 1. GOAWAY evicts the session so the next send opens a fresh session.
+    const created = [];
+    const makeFakeSession = () => {
+        const sess = new EventEmitter();
+        sess.closed = false;
+        sess.destroyed = false;
+        sess.close = cb => { sess.closed = true; if (cb) cb(); };
+        sess.destroy = () => { sess.destroyed = true; };
+        sess.request = () => {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.setEncoding = () => {};
+            req.close = () => {};
+            req.end = () => {
+                setImmediate(() => {
+                    req.emit('response', { ':status': 200 });
+                    req.emit('end');
+                });
+            };
+            return req;
+        };
+        created.push(sess);
+        return sess;
+    };
+
+    const sender = createApnsSender({ env: testApnsEnv(), connect: makeFakeSession });
+    const r1 = await sender.send({ apnsToken: 'a'.repeat(64), notification: { title: 'T', body: 'B' } });
+    assert.equal(r1.sent, true);
+    assert.equal(created.length, 1);
+    assert.equal(sender.openSessions, 1);
+
+    created[0].emit('goaway');
+    assert.equal(sender.openSessions, 0);
+
+    const r2 = await sender.send({ apnsToken: 'a'.repeat(64), notification: { title: 'T', body: 'B' } });
+    assert.equal(r2.sent, true);
+    assert.equal(created.length, 2);
+    await sender.close();
+
+    // 2. Abrupt stream close without 'end' or 'error' resolves immediately with apns_stream_closed.
+    const abruptSender = createApnsSender({
+        env: testApnsEnv(),
+        timeoutMs: 5000,
+        connect: () => {
+            const sess = new EventEmitter();
+            sess.closed = false;
+            sess.destroyed = false;
+            sess.close = cb => { sess.closed = true; if (cb) cb(); };
+            sess.destroy = () => { sess.destroyed = true; };
+            sess.request = () => {
+                const req = new EventEmitter();
+                req.setTimeout = () => {};
+                req.setEncoding = () => {};
+                req.close = () => {};
+                req.end = () => { setImmediate(() => req.emit('close')); };
+                return req;
+            };
+            return sess;
+        }
+    });
+    const t0 = Date.now();
+    const abrupt = await abruptSender.send({ apnsToken: 'a'.repeat(64), notification: { title: 'T', body: 'B' } });
+    assert.equal(abrupt.sent, false);
+    assert.equal(abrupt.reason, 'apns_stream_closed');
+    assert.ok(Date.now() - t0 < 1000, 'should settle immediately instead of waiting for 5s timeout');
+    await abruptSender.close();
+});
+
+test('L2: formatBatchedMoves headlines and deep-links the favorite team when two teams tie', () => {
+    const dev = {
+        deviceId: 'device-l2-test-1',
+        apnsToken: 'a'.repeat(64),
+        favoriteTeams: ['Alabama'],
+        watchedPlayers: [],
+        preferences: {
+            isEnabled: true,
+            deliveryMode: 'instant',
+            quietHoursEnabled: false,
+            favoriteTeamMoves: true,
+            dailyCap: 10,
+            timeZoneIdentifier: 'UTC'
+        }
+    };
+    const twoCommitsToRival = [
+        { type: 'player_committed', playerId: 'Alabama-P1', name: 'P1', position: 'WR', origin: 'Alabama', destination: 'Ohio State', rating: 88 },
+        { type: 'player_committed', playerId: 'Alabama-P2', name: 'P2', position: 'CB', origin: 'Alabama', destination: 'Ohio State', rating: 87 }
+    ];
+    const routed = routeEventsForDevice({
+        device: dev,
+        events: twoCommitsToRival,
+        now: new Date('2027-01-03T14:00:00Z')
+    });
+    assert.equal(routed.immediate.length, 1);
+    assert.equal(routed.immediate[0].title, 'Alabama: 2 Portal Moves');
+    assert.deepEqual(routed.immediate[0].userInfo, { type: 'team', teamName: 'Alabama' });
+
+    // Direct helper call also prefers favorite team when passed.
+    const batched = formatBatchedMoves(
+        twoCommitsToRival.map(event => ({ event, reason: 'favorite_team_out' })),
+        ['Alabama']
+    );
+    assert.equal(batched.userInfo.teamName, 'Alabama');
+});
+
+test('L3: buildDigestNotification counts outgoing player_committed moves without double-counting entered+committed', () => {
+    const dev = {
+        deviceId: 'device-l3-test-1',
+        apnsToken: 'a'.repeat(64),
+        favoriteTeams: ['Alabama'],
+        watchedPlayers: [],
+        preferences: { isEnabled: true, deliveryMode: 'daily_digest', teamCommitsOnly: true }
+    };
+
+    // Outgoing commit only (e.g. teamCommitsOnly user) must tally -1 out for Alabama.
+    const commitOnly = buildDigestNotification({
+        device: dev,
+        queuedEvents: [
+            { type: 'player_committed', playerId: 'Alabama-Ty', name: 'Ty', origin: 'Alabama', destination: 'Texas' }
+        ]
+    });
+    assert.match(commitOnly.body, /Alabama: \+0 in, -1 out/);
+
+    // Same player entering AND committing in the same digest queue must count as -1 out, not -2.
+    const both = buildDigestNotification({
+        device: dev,
+        queuedEvents: [
+            { type: 'player_entered', playerId: 'Alabama-Ty', name: 'Ty', origin: 'Alabama', destination: null },
+            { type: 'player_committed', playerId: 'Alabama-Ty', name: 'Ty', origin: 'Alabama', destination: 'Texas' },
+            { type: 'player_committed', playerId: 'USC-In', name: 'In', origin: 'USC', destination: 'Alabama' }
+        ]
+    });
+    assert.match(both.body, /Alabama: \+1 in, -1 out/);
+});
+
+test('L4: DELETE /api/push/register/:deviceId validates deviceId format', async () => {
+    const app = require('../api/index.js');
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const short = await fetch(`${base}/api/push/register/abc`, { method: 'DELETE' });
+        assert.equal(short.status, 400);
+        assert.deepEqual(await short.json(), { error: 'Invalid deviceId' });
+
+        const badChars = await fetch(`${base}/api/push/register/bad%20device!id`, { method: 'DELETE' });
+        assert.equal(badChars.status, 400);
+        assert.deepEqual(await badChars.json(), { error: 'Invalid deviceId' });
+    } finally {
+        await new Promise(resolve => server.close(resolve));
+    }
 });

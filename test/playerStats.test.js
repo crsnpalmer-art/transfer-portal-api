@@ -86,3 +86,10 @@ test('mergeAdvancedStats: PPA and usage for one id merge into a single player', 
     assert.equal(merged.length, 1);
     assert.ok(merged[0].ppa && merged[0].usage);
 });
+
+test('M7: groupPlayerStats and mergeAdvancedStats guard against non-array inputs', () => {
+    assert.deepEqual(groupPlayerStats(null, 'Alabama', 2025), []);
+    assert.deepEqual(groupPlayerStats(undefined, 'Alabama', 2025), []);
+    assert.deepEqual(groupPlayerStats({ not: 'an array' }, 'Alabama', 2025), []);
+    assert.deepEqual(mergeAdvancedStats(null, undefined, 'Alabama', 2025), []);
+});

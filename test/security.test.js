@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
     parseAllowedOrigins,
     isOriginAllowed,
+    buildCorsOptions,
     clientIP,
     createRateLimiter,
     safeEqual,
@@ -18,6 +19,11 @@ test('CORS allows native requests (no Origin), official site, localhost, and ALL
     assert.equal(isOriginAllowed('https://preview.example.com', allowed), true);
     assert.equal(isOriginAllowed('http://localhost:3000', allowed), true);
     assert.equal(isOriginAllowed('https://evil-scraper.example.net', allowed), false);
+});
+
+test('L4: CORS allows DELETE in addition to GET, POST, and OPTIONS', () => {
+    const opts = buildCorsOptions({});
+    assert.deepEqual(opts.methods, ['GET', 'POST', 'DELETE', 'OPTIONS']);
 });
 
 test('clientIP extracts first x-forwarded-for address and falls back to req.ip', () => {

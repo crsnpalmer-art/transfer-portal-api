@@ -5,7 +5,7 @@ const {
 } = require('../lib/sharedCache');
 const { createMemoryStore, validateRegistrationPayload } = require('../lib/pushStore');
 const {
-    cached, clearCached, expireCached, setSharedCache
+    cached, cacheVersion, clearCached, expireCached, setSharedCache
 } = require('../lib/cfbd');
 const { buildTeamDirectory, serializeTeamDirectory, hydrateTeamDirectory } = require('../lib/teams');
 const { buildSeasonModel, serializeSeasonModel, deserializeSeasonModel, seasonSummary } = require('../lib/season');
@@ -189,4 +189,94 @@ test('push registration and routing canonicalize Cal, Pitt, and Florida Atlantic
     });
     assert.ok(digest.body.includes('California'));
     assert.ok(digest.body.includes('Pittsburgh'));
+});
+
+test('H1: forceReload bypasses shared L2 on cold instances and L2 hydrates do not advance cacheVersion', async () => {
+    const mem = createMemoryStore();
+    setSharedCache(createSharedCache({}, { backend: mem, log: { warn() {} } }));
+
+    let loads = 0;
+    await cached('portal:2027', 60000, async () => {
+        loads += 1;
+        return [{ name: 'Stale Player' }];
+    }, { shared: true });
+    await new Promise(r => setImmediate(r));
+    assert.equal(loads, 1);
+    assert.ok(cacheVersion('portal:2027') > 0);
+
+    // Cold instance hydrating from L2 must NOT advance cacheVersion above 0.
+    clearCached('');
+    assert.equal(cacheVersion('portal:2027'), 0);
+    const hydrated = await cached('portal:2027', 60000, async () => {
+        loads += 1;
+        return [{ name: 'Should Not Run' }];
+    }, { shared: true });
+    assert.equal(loads, 1);
+    assert.deepEqual(hydrated, [{ name: 'Stale Player' }]);
+    assert.equal(cacheVersion('portal:2027'), 0);
+
+    // Cold instance with forceReload: true bypasses L2, calls loader, updates L2, and advances cacheVersion.
+    clearCached('');
+    const refreshed = await cached('portal:2027', 60000, async () => {
+        loads += 1;
+        return [{ name: 'Fresh Player' }];
+    }, { shared: true, forceReload: true });
+    assert.equal(loads, 2);
+    assert.deepEqual(refreshed, [{ name: 'Fresh Player' }]);
+    assert.ok(cacheVersion('portal:2027') > 0);
+
+    await new Promise(r => setImmediate(r));
+    clearCached('');
+    const afterRefresh = await cached('portal:2027', 60000, async () => {
+        loads += 1;
+        return [];
+    }, { shared: true });
+    assert.equal(loads, 2);
+    assert.deepEqual(afterRefresh, [{ name: 'Fresh Player' }]);
+});
+
+test('M2: expired L2 entries fall through to loader (using stale L2 as fallback on failure) instead of looping', async () => {
+    const mem = createMemoryStore();
+    const shared = createSharedCache({}, { backend: mem, log: { warn() {} } });
+    setSharedCache(shared);
+
+    // Seed an L2 entry whose loadedAt is 20 minutes old (still alive in Redis for 30m, but expired for a 15m caller).
+    const oldLoadedAt = Date.now() - 20 * 60 * 1000;
+    await shared.set('cfbd:usage', { quota: { used: 100 } }, 30 * 60 * 1000, oldLoadedAt);
+
+    // A caller with a 15m TTL must NOT accept the 20m-old L2 entry; it calls loader() to refresh.
+    let loads = 0;
+    const fresh = await cached('cfbd:usage', 15 * 60 * 1000, async () => {
+        loads += 1;
+        return { quota: { used: 250 } };
+    }, { shared: true });
+    assert.equal(loads, 1);
+    assert.deepEqual(fresh, { quota: { used: 250 } });
+
+    // If loader() fails when L2 is expired, it falls back to the stale L2 value and backs off (no 5s loop).
+    clearCached('');
+    await shared.set('cfbd:usage', { quota: { used: 100 } }, 30 * 60 * 1000, oldLoadedAt);
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+        let failLoads = 0;
+        const failing = async () => { failLoads += 1; throw new Error('CFBD down'); };
+        const fallback1 = await cached('cfbd:usage', 15 * 60 * 1000, failing, { shared: true });
+        const fallback2 = await cached('cfbd:usage', 15 * 60 * 1000, failing, { shared: true });
+        assert.deepEqual(fallback1, { quota: { used: 100 } });
+        assert.deepEqual(fallback2, { quota: { used: 100 } });
+        assert.equal(failLoads, 1);
+    } finally {
+        console.warn = warn;
+    }
+
+    // cacheOnly callers STILL accept an expired L2 entry without calling loader().
+    clearCached('');
+    let cacheOnlyLoads = 0;
+    const staleForCircuit = await cached('cfbd:usage', 15 * 60 * 1000, async () => {
+        cacheOnlyLoads += 1;
+        return { quota: { used: 999 } };
+    }, { shared: true, cacheOnly: true });
+    assert.equal(cacheOnlyLoads, 0);
+    assert.deepEqual(staleForCircuit, { quota: { used: 100 } });
 });
